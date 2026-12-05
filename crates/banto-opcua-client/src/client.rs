@@ -949,6 +949,8 @@ impl ConnectedClient {
         self.ensure_subscribable()?;
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
+        // ロックを待つ間に別の呼び出しの取り消しで印が立ちうるので、ロックの中でも確かめる。
+        self.ensure_subscribable()?;
         self.monitor_locked(&info, &mut monitored, nodes).await
     }
 
@@ -988,6 +990,8 @@ impl ConnectedClient {
         self.ensure_subscribable()?;
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
+        // ロックを待つ間に別の呼び出しの取り消しで印が立ちうるので、ロックの中でも確かめる。
+        self.ensure_subscribable()?;
         let Some(current) = monitored.as_mut() else {
             return self.monitor_locked(&info, &mut monitored, nodes).await;
         };
@@ -1145,8 +1149,9 @@ impl ConnectedClient {
         let Link::Connected(generation) = *self.link.borrow() else {
             return Err(Error::Disconnected);
         };
-        self.ensure_subscribable()?;
         let mut monitored = self.monitored.lock().await;
+        // チェックはロックの中（待つ間に別の呼び出しの取り消しで印が立ちうる）。
+        self.ensure_subscribable()?;
         let Some(current) = monitored.as_mut() else {
             return Ok(Vec::new());
         };
@@ -1218,6 +1223,8 @@ impl ConnectedClient {
         deleting.keep();
     }
 
+    /// **購読用のロック（`monitored`）を取った直後に呼ぶ**（ロックの前のチェックだけでは、
+    /// 待っている間に別の呼び出しの取り消しで印が立つと素通りする）。
     /// 購読の呼び出しを受けられるか。CreateSubscription の成否が分からないまま取り消された
     /// 接続では、サーバーに数えられない購読が残っているかもしれないので、何も送らずに断る。
     fn ensure_subscribable(&self) -> Result<(), Error> {

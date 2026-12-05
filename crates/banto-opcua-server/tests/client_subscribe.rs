@@ -649,3 +649,38 @@ async fn a_call_cancelled_before_the_subscription_id_arrives_makes_subscribing_f
     client.disconnect().await.expect("client disconnects");
     server.shutdown().await.expect("server shuts down");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waiting_for_the_lock_rechecks_after_another_call_is_cancelled() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0)
+            .with_max_subscriptions_per_session(NonZeroUsize::MIN),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+
+    // 先の呼び出しは CreateSubscription を送って応答待ち（購読用のロックを持ったまま）。
+    let mut first = Box::pin(client.monitor_more(std::slice::from_ref(&a)));
+    assert!(poll_once(&mut first).await.is_pending(), "先は応答の前");
+
+    // 後の呼び出しは、まだ印が無いうちに入口を通ってロック待ちになる。
+    let mut second = Box::pin(client.monitor_more(std::slice::from_ref(&a)));
+    for _ in 0..5 {
+        assert!(poll_once(&mut second).await.is_pending(), "後はロック待ち");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 先を取り消すと `unknown` が立つ。後はロックを得た後で確かめ直して、何も送らずに断る。
+    drop(first);
+    let err = second.await.expect_err("後は断る");
+    assert!(
+        matches!(&err, ClientError::Subscribe(message) if message.contains("接続し直して")),
+        "張り直しを促す: {err}"
+    );
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}
