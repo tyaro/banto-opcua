@@ -199,6 +199,12 @@ impl PublishSignals {
         self.lost.load(Ordering::SeqCst)
     }
 
+    /// 購読が無い（`lost`）の知らせだけを消す。購読を作った後、それより前に送った Publish の
+    /// 遅れた `BadNoSubscription` を消すのに使う。
+    pub(crate) fn clear_lost(&self) {
+        self.lost.store(false, Ordering::SeqCst);
+    }
+
     /// 購読を作り直す前に消す。
     pub(crate) fn clear(&self) {
         self.failed.store(false, Ordering::SeqCst);

@@ -559,3 +559,93 @@ async fn a_cancelled_monitor_more_rolls_back_and_its_leftover_item_does_not_feed
     client.disconnect().await.expect("client disconnects");
     server.shutdown().await.expect("server shuts down");
 }
+
+/// `call` を 1 回だけ poll する（まだ終わっていないこと）。
+fn poll_once<F: Future + Unpin>(call: &mut F) -> impl Future<Output = Poll<F::Output>> + '_ {
+    std::future::poll_fn(move |cx| Poll::Ready(std::pin::Pin::new(&mut *call).poll(cx)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_left_by_a_cancelled_call_is_deleted_before_the_next_one() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0)
+            .with_max_subscriptions_per_session(NonZeroUsize::MIN),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+
+    // 1 回目の poll で CreateSubscription を送る。応答が届くのを待ってから 2 回目の poll で
+    // 購読の ID を受け取り、CreateMonitoredItems を送ったところで取り消す。
+    let mut call = Box::pin(client.monitor_more(std::slice::from_ref(&a)));
+    assert!(poll_once(&mut call).await.is_pending(), "1 回目は応答の前");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        poll_once(&mut call).await.is_pending(),
+        "2 回目は CreateMonitoredItems の応答の前"
+    );
+    drop(call);
+
+    // 取り消した呼び出しの購読はサーバーに残っている。次の呼び出しがそれを消してから
+    // 作るので、購読 1 つの上限に当たらない。
+    let statuses = client
+        .monitor_more(std::slice::from_ref(&a))
+        .await
+        .expect("取り消しで残った購読を消してから作る");
+    assert_eq!(statuses, vec![StatusCode::GOOD]);
+    let readings = wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+    assert_eq!(readings.len(), 1);
+    update_tag(&server, "A", 10.0);
+    wait_for(&client, |readings| readings[0].value == double(10.0)).await;
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_cancelled_before_the_subscription_id_arrives_makes_subscribing_fail() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+
+    // CreateSubscription を送った直後に取り消す。サーバーに購読ができたか分からない。
+    let mut call = Box::pin(client.monitor_more(std::slice::from_ref(&a)));
+    assert!(
+        poll_once(&mut call).await.is_pending(),
+        "応答の前に取り消す"
+    );
+    drop(call);
+
+    for err in [
+        client
+            .monitor_more(std::slice::from_ref(&a))
+            .await
+            .expect_err("monitor_more は断る"),
+        client
+            .monitor(std::slice::from_ref(&a))
+            .await
+            .expect_err("monitor も断る"),
+        client.latest().await.expect_err("latest も断る"),
+    ] {
+        assert!(
+            matches!(&err, ClientError::Subscribe(message) if message.contains("接続し直して")),
+            "張り直しを促す: {err}"
+        );
+    }
+    // 購読の外の操作は続けて使える。
+    let readings = client
+        .read_batch(std::slice::from_ref(&a))
+        .await
+        .expect("read_batch は使える");
+    assert_eq!(readings[0].value, double(1.0));
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}

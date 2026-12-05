@@ -19,6 +19,7 @@
 
 - クライアントの購読モードの MonitoredItem の `client_handle` を、登録の位置 + 1 から、接続の中で単調に増える番号に変えた。表は `client_handle` から行を引き、知らない番号の通知は捨てる。作成のタイムアウトや取り消しでサーバーに残った MonitoredItem の通知が、後から同じ位置に足した別のノードの行に入らない。
 - 購読を作り直す口（`monitor`・`latest`）も、作っている途中で呼び出しを取り消したとき、次の `latest` で元の並びから作り直す。
+- 購読を作る途中（CreateSubscription の応答で ID を得た後）で呼び出しを取り消したとき、サーバーに残った購読の ID を控え、次に購読を作る前に `DeleteSubscriptions` で消す（今の接続のものだけ、ベストエフォート）。1 セッションに購読 1 つしか許さないサーバーで、取り消しの後の呼び出しが `BadTooManySubscriptions` にならない。CreateSubscription の応答の前に取り消された（または `BadTimeout`）ときは購読ができたか分からないので、その接続の `monitor`・`monitor_more`・`latest` は何も送らず `Error::Subscribe`（接続し直してください）を返す。`read_batch`・`write_batch` などは使える。
 - workspace の version を 0.3.5 にした。
 
 ## [0.3.4] - 2026-11-26

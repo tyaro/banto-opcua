@@ -185,6 +185,7 @@ impl OpcUaClient {
             signals,
             monitored: tokio::sync::Mutex::new(None),
             registrations: AtomicU64::new(0),
+            leftovers: std::sync::Mutex::default(),
             handles: ClientHandles::default(),
             task: Some(task.disarm()),
             _client: client,
@@ -432,8 +433,55 @@ impl<T> Drop for AbortOnDrop<T> {
 struct Monitored {
     addresses: Vec<NodeAddress>,
     subscription_id: u32,
+    /// `subscription_id` の購読を作った接続の世代（`generation` と違い、作り直しの印で 0 に
+    /// しない）。消す前に取り消されたとき、どの接続の購読かを片付けの一覧に残すのに使う。
+    subscription_generation: u64,
     /// 購読を作った接続の世代。張り直した後は作り直す。
     generation: u64,
+}
+
+/// 呼び出しの取り消し（future の drop）で、外の状態に残せなかった購読（ADR-0006）。
+#[derive(Debug, Default)]
+struct Leftovers {
+    /// サーバーに残っているかもしれない購読の ID と、それを作った接続の世代。次に購読を
+    /// 作る前に、今の接続のものを消す（張り直した後の ID はサーバーに無いので捨てる）。
+    subscriptions: Vec<(u32, u64)>,
+    /// CreateSubscription を送った後、応答の前に取り消された（または時間切れになった）。
+    /// サーバーに購読ができたか分からないので、この接続ではもう購読を作らない。
+    unknown: bool,
+}
+
+/// 作った（または作っている、消している）購読の ID を、外の状態に残すまで持つ。
+///
+/// [`Self::keep`] せずに drop されたら（呼び出しの取り消し）、ID が分かっていれば
+/// [`Leftovers::subscriptions`] に積み、分からなければ（CreateSubscription の応答の前）
+/// [`Leftovers::unknown`] を立てる。
+struct PendingSubscription<'a> {
+    leftovers: &'a std::sync::Mutex<Leftovers>,
+    generation: u64,
+    id: Option<u32>,
+}
+
+impl PendingSubscription<'_> {
+    /// 外の状態に残した（または片付けた）。ID を返す（分からなければ 0）。
+    fn keep(self) -> u32 {
+        let id = self.id.unwrap_or(0);
+        std::mem::forget(self);
+        id
+    }
+}
+
+impl Drop for PendingSubscription<'_> {
+    fn drop(&mut self) {
+        let mut leftovers = self
+            .leftovers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.id {
+            Some(id) => leftovers.subscriptions.push((id, self.generation)),
+            None => leftovers.unknown = true,
+        }
+    }
 }
 
 /// 接続済みのセッション。
@@ -456,6 +504,8 @@ pub struct ConnectedClient {
     monitored: tokio::sync::Mutex<Option<Monitored>>,
     /// 購読を作るたびに増える登録の番号。
     registrations: AtomicU64,
+    /// 取り消しで残った購読と、作成の成否が分からない印。
+    leftovers: std::sync::Mutex<Leftovers>,
     /// MonitoredItem の `client_handle`。接続の中で使い回さない。
     handles: ClientHandles,
     task: Option<JoinHandle<()>>,
@@ -881,11 +931,22 @@ impl ConnectedClient {
     ///
     /// 接続ごとの失敗（切断、購読やサービス全体のエラー）は `Err`。
     ///
+    /// 「次で作り直す」は、取り消した呼び出しの購読がサーバーに残らないときだけ成り立つ。
+    /// 購読を作る途中で呼び出しを取り消した（future を drop した）とき:
+    /// - CreateSubscription の応答で購読の ID を得た後なら、その ID を控えておき、次に購読を
+    ///   作る前（この接続の `monitor`・[`Self::monitor_more`]・[`Self::latest`] のいずれか）に
+    ///   消す。1 セッションに購読 1 つしか許さないサーバーでも、次の作成が上限に当たらない。
+    /// - 要求を送った後、応答の前なら（または応答が `BadTimeout`）、サーバーに購読ができたか
+    ///   分からない。以後この接続の `monitor`・[`Self::monitor_more`]・[`Self::latest`] は
+    ///   何も送らず [`Error::Subscribe`] を返すので、接続し直す（購読を失ったときと同じ）。
+    ///   [`Self::read_batch`]・[`Self::write_batch`] などは引き続き使える。
+    ///
     /// 登録を丸ごと入れ替える口で、前の値は引き継がない（作り直した購読の最初の通知まで、
     /// どのノードも `BadWaitingForInitialData`）。また新しい購読を先に作るので、作っている
     /// 間は購読が 2 つになる。今の並びにノードを足していくだけなら
     /// [`Self::monitor_more`] を使う（今の値を保ち、購読を 1 つに保つ）。
     pub async fn monitor(&self, nodes: &[NodeAddress]) -> Result<Vec<StatusCode>, Error> {
+        self.ensure_subscribable()?;
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
         self.monitor_locked(&info, &mut monitored, nodes).await
@@ -920,7 +981,11 @@ impl ConnectedClient {
     /// 接続の中で使い回さないので、その通知はどの行にも入らない（値を取り違えない）。残った
     /// MonitoredItem は購読を作り直すか消すまでサーバーに残る。呼び出しを取り消したときも、
     /// 足した行と登録は同じように戻る。
+    ///
+    /// 購読を作る経路（まだ登録が無い、今の購読が無い）で取り消したときの購読の片付けと、
+    /// 作成の成否が分からないときの [`Error::Subscribe`] は [`Self::monitor`] と同じ。
     pub async fn monitor_more(&self, nodes: &[NodeAddress]) -> Result<Vec<StatusCode>, Error> {
+        self.ensure_subscribable()?;
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
         let Some(current) = monitored.as_mut() else {
@@ -1009,9 +1074,14 @@ impl ConnectedClient {
         let mut addresses = current.addresses.clone();
         addresses.extend_from_slice(nodes);
         current.generation = 0;
-        let (subscription_id, statuses) = self.subscribe(info, &addresses, None).await?;
-        self.forget_subscription(current).await;
-        current.subscription_id = subscription_id;
+        let (created, statuses) = self.subscribe(info, &addresses, None).await?;
+        // 新しい購読の ID を先に残してから、前の購読を消す（消している間に取り消されても
+        // 新しい ID を失わない。前の ID は片付けの一覧に移る）。
+        let previous = std::mem::replace(&mut current.subscription_id, created.keep());
+        let previous_generation =
+            std::mem::replace(&mut current.subscription_generation, info.generation);
+        self.delete_subscription_tracked(previous, previous_generation)
+            .await;
         if !self.on_connection(info.generation) {
             // 表は足した並びのままだが、世代が合わないので次の latest で
             // 元の並びから作り直す。
@@ -1038,15 +1108,17 @@ impl ConnectedClient {
             // （drop）のときは次の latest で前の並びから作り直すよう、世代を合わなくしておく。
             previous.generation = 0;
         }
-        let (subscription_id, statuses) = self.subscribe(info, nodes, None).await?;
-        if let Some(mut previous) = monitored.take() {
-            self.forget_subscription(&mut previous).await;
-        }
-        *monitored = Some(Monitored {
+        let (created, statuses) = self.subscribe(info, nodes, None).await?;
+        // 新しい購読を先に残してから、前の購読を消す（resubscribe_with と同じ）。
+        let previous = monitored.replace(Monitored {
             addresses: nodes.to_vec(),
-            subscription_id,
+            subscription_id: created.keep(),
+            subscription_generation: info.generation,
             generation: info.generation,
         });
+        if let Some(mut previous) = previous {
+            self.forget_subscription(&mut previous).await;
+        }
         // 作っている間に張り直していたら、古い名前空間の番号で作ったかもしれない。
         // 作成の結果は当てにならないので失敗にし、次の latest で作り直す。
         if !self.on_connection(info.generation) {
@@ -1067,11 +1139,13 @@ impl ConnectedClient {
     ///   `Err`（呼び出し側が張り直す）。自動再接続なら作り直す。
     /// - 自動再接続で張り直した後は、NamespaceArray を読み直して購読を作り直す。
     ///
-    /// `Err` は `read_batch` と同じく接続ごとの失敗。
+    /// `Err` は `read_batch` と同じく接続ごとの失敗。作り直しを取り消したときの購読の片付けと、
+    /// 作成の成否が分からない接続での [`Error::Subscribe`] は [`Self::monitor`] と同じ。
     pub async fn latest(&self) -> Result<Vec<NodeReading>, Error> {
         let Link::Connected(generation) = *self.link.borrow() else {
             return Err(Error::Disconnected);
         };
+        self.ensure_subscribable()?;
         let mut monitored = self.monitored.lock().await;
         let Some(current) = monitored.as_mut() else {
             return Ok(Vec::new());
@@ -1100,11 +1174,15 @@ impl ConnectedClient {
             // 必ず作り直すよう、作り終えるまで世代を合わなくしておく。
             current.generation = 0;
             match self.subscribe(&info, &current.addresses, carried).await {
-                Ok((subscription_id, _)) => {
+                Ok((created, _)) => {
                     // 同じ接続の中では ID は重ならないので、新しい購読ができてから消す
                     // （あいだに購読が無くなって BadNoSubscription にならないように）。
-                    self.forget_subscription(current).await;
-                    current.subscription_id = subscription_id;
+                    // 新しい ID を先に残す（消している間に取り消されても失わない）。
+                    let previous = std::mem::replace(&mut current.subscription_id, created.keep());
+                    let previous_generation =
+                        std::mem::replace(&mut current.subscription_generation, info.generation);
+                    self.delete_subscription_tracked(previous, previous_generation)
+                        .await;
                     current.generation = info.generation;
                 }
                 // 表はもう新しい登録に替わっていて、古い購読の通知を受けない。世代は 0 の
@@ -1120,12 +1198,55 @@ impl ConnectedClient {
 
     /// 登録の購読を消し、ID を忘れる。もう消してあれば何もしない。
     async fn forget_subscription(&self, monitored: &mut Monitored) {
-        if monitored.subscription_id != 0 {
-            let _ = self
-                .session
-                .delete_subscription(monitored.subscription_id)
-                .await;
-            monitored.subscription_id = 0;
+        let id = std::mem::take(&mut monitored.subscription_id);
+        self.delete_subscription_tracked(id, monitored.subscription_generation)
+            .await;
+    }
+
+    /// `generation` の接続で作った購読 `id` を消す（ベストエフォート、失敗は無視）。`id` が
+    /// 0 なら何もしない。消している間に取り消されたら、ID を片付けの一覧に残す。
+    async fn delete_subscription_tracked(&self, id: u32, generation: u64) {
+        if id == 0 {
+            return;
+        }
+        let deleting = PendingSubscription {
+            leftovers: &self.leftovers,
+            generation,
+            id: Some(id),
+        };
+        let _ = self.session.delete_subscription(id).await;
+        deleting.keep();
+    }
+
+    /// 購読の呼び出しを受けられるか。CreateSubscription の成否が分からないまま取り消された
+    /// 接続では、サーバーに数えられない購読が残っているかもしれないので、何も送らずに断る。
+    fn ensure_subscribable(&self) -> Result<(), Error> {
+        if self.leftovers.lock().map_err(poisoned)?.unknown {
+            return Err(Error::Subscribe(
+                "購読を作れたか分からないまま呼び出しが取り消されました。接続し直してください"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 取り消しで残った購読のうち、`generation` の接続のものを消す（ベストエフォート）。
+    /// 張り直した前の接続の ID はサーバーに無いので捨てる。購読 1 つしか許さないサーバーでも
+    /// 次の購読を作れるよう、購読を作る前に呼ぶ。
+    ///
+    /// 今の接続の購読を 1 つでも消したら `true`。
+    async fn clean_up_leftovers(&self, generation: u64) -> Result<bool, Error> {
+        let mut deleted = false;
+        loop {
+            // 1 つずつ取り出す。消している間に取り消されても、残りは一覧に残る。
+            let next = self.leftovers.lock().map_err(poisoned)?.subscriptions.pop();
+            let Some((id, created_on)) = next else {
+                return Ok(deleted);
+            };
+            if created_on == generation && self.on_connection(generation) {
+                self.delete_subscription_tracked(id, created_on).await;
+                deleted = true;
+            }
         }
     }
 
@@ -1133,12 +1254,19 @@ impl ConnectedClient {
     /// ノードごとの作成の StatusCode を返す。
     ///
     /// `carried` は、作成に成功する行が引き継ぐそれまでの値（登録した順）。
+    ///
+    /// 作る前に、取り消しで残った今の接続の購読を消す（[`Self::clean_up_leftovers`]）。
+    /// 返す購読の ID は [`PendingSubscription`] に入れたままで、呼び出し側が外の状態に
+    /// 残してから [`PendingSubscription::keep`] する。それまでに取り消されたら、ID は
+    /// 片付けの一覧に移る。CreateSubscription の応答の前に取り消されたか時間切れになったら、
+    /// 作成の成否が分からないので、この接続の購読の呼び出しを断る印を立てる。
     async fn subscribe(
         &self,
         info: &ServerInfo,
         addresses: &[NodeAddress],
         carried: Option<Vec<NodeReading>>,
-    ) -> Result<(u32, Vec<StatusCode>), Error> {
+    ) -> Result<(PendingSubscription<'_>, Vec<StatusCode>), Error> {
+        let cleaned = self.clean_up_leftovers(info.generation).await?;
         let registration = self.registrations.fetch_add(1, Ordering::SeqCst) + 1;
         let settings = &self.config.subscription;
         let prepared = prepare_items(info, settings, addresses, &self.handles, carried);
@@ -1166,7 +1294,14 @@ impl ConnectedClient {
             },
             |_, _| {},
         );
-        let subscription_id = self
+        // 要求を送った後は、応答で ID を得るまで成否が分からない。ここで取り消されたら
+        // （drop）、この接続の購読の呼び出しを断る印が立つ。
+        let mut pending = PendingSubscription {
+            leftovers: &self.leftovers,
+            generation: info.generation,
+            id: None,
+        };
+        let subscription_id = match self
             .session
             .create_subscription(
                 settings.publishing_interval,
@@ -1178,7 +1313,21 @@ impl ConnectedClient {
                 callbacks,
             )
             .await
-            .map_err(|err| Error::Subscribe(format!("購読を作れませんでした: {err}")))?;
+        {
+            Ok(id) => id,
+            Err(err) => {
+                if err.status() == UaStatusCode::BadTimeout {
+                    // 時間切れでも、サーバーが購読を作ったかは分からない（drop と同じ扱い）。
+                    drop(pending);
+                } else {
+                    // サーバーが断った。購読はできていない。
+                    pending.keep();
+                }
+                return Err(Error::Subscribe(format!("購読を作れませんでした: {err}")));
+            }
+        };
+        // ID が分かった。ここから外の状態に残すまでに取り消されたら、片付けの一覧に移る。
+        pending.id = Some(subscription_id);
 
         let created = match self
             .create_items(info, subscription_id, &prepared.requests)
@@ -1186,11 +1335,19 @@ impl ConnectedClient {
         {
             Ok(created) => created,
             Err(failure) => {
-                // 作れた MonitoredItem も購読ごと消える。
+                // 作れた MonitoredItem も購読ごと消える。消している間に取り消されたら、
+                // `pending` が ID を片付けの一覧に移す。
                 let _ = self.session.delete_subscription(subscription_id).await;
+                pending.keep();
                 return Err(failure.error);
             }
         };
+        if cleaned {
+            // 残った購読を消したとき、サーバーは待っていた Publish を `BadNoSubscription` で
+            // 返す（購読が 1 つも無くなるため）。その応答は表を入れ替えた後に届くことがあるが、
+            // 新しい購読に MonitoredItem を作れた今は古い知らせなので消す。
+            self.signals.clear_lost();
+        }
         let mut statuses = prepared.statuses;
         {
             let mut table = self.table.lock().map_err(poisoned)?;
@@ -1199,7 +1356,7 @@ impl ConnectedClient {
                 statuses[position] = status;
             }
         }
-        Ok((subscription_id, statuses))
+        Ok((pending, statuses))
     }
 
     /// 購読に MonitoredItem を作り、要求ごとの作成の StatusCode を要求の順に返す。
