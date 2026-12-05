@@ -32,7 +32,7 @@ use crate::{
     fixed_tags::{self, FixedTags},
     reading,
     security::{Gatekeeper, SecurityEvent, SecurityLog, ua_mode, ua_policy},
-    tag_manager::WritePath,
+    tag_manager::{MonitoredItemCounts, WritePath},
 };
 
 /// 直近の [`SecurityEvent`] を残す数。
@@ -426,6 +426,23 @@ impl RunningServer {
     ) -> Result<(), Error> {
         self.fixed_tags
             .set_tag_writable(connection, group, tag, writable)
+    }
+
+    /// タグの Value の MonitoredItem（購読の監視項目）の登録数を返す。試験・診断用。
+    ///
+    /// クライアントが購読（`monitor`）で監視すると `created`・`live` が増える。周期
+    /// Read は MonitoredItem を作らないので、どちらの経路で値を取っているかを
+    /// サーバー側で区別できる。再接続での再登録は `created` を増やす。数えるのは
+    /// 動的タグの Value 属性だけで、サンプルの固定タグ（`Speed` / `Running`）は
+    /// 対象外。`remove_tag` は MonitoredItem を保持するので、削除中は誤りになるが、
+    /// 同じ名前で再登録すれば数も戻る。タグが無ければ [`Error::TagUpdate`]。
+    pub fn monitored_items(
+        &self,
+        connection: &str,
+        group: &str,
+        tag: &str,
+    ) -> Result<MonitoredItemCounts, Error> {
+        self.fixed_tags.monitored_items(connection, group, tag)
     }
 
     /// タグを削除し、既存の購読へ `BadNodeIdUnknown` を通知する。

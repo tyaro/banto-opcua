@@ -33,6 +33,7 @@ pub use handlers::ServerHandlers;
 pub use reading::TagReading;
 pub use security::{AuthenticateFuture, SecurityEvent, SecurityEventKind, UserAuthenticator};
 pub use server::{OpcUaServer, RunningServer};
+pub use tag_manager::MonitoredItemCounts;
 
 /// 証明書の信頼の一覧（ADR-0009）。クライアントのクレートと同じ型。
 pub use banto_opcua_pki::{TrustList, TrustState, TrustedCertificate};

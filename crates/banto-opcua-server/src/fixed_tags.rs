@@ -24,7 +24,7 @@ use crate::{
     Error, TagReading,
     metadata::{self, Property},
     reading,
-    tag_manager::{self, TagName, TagNodeManager, WritePath},
+    tag_manager::{self, MonitoredItemCounts, TagName, TagNodeManager, WritePath},
 };
 
 const MANAGER_NAME: &str = "banto-fixed-tags";
@@ -500,6 +500,21 @@ impl FixedTags {
         space.delete(&id, true);
         self.manager.inner().tags().write().remove(&id);
         Ok(())
+    }
+
+    /// 動的タグの Value の MonitoredItem の登録数。タグが無ければ誤り。
+    pub fn monitored_items(
+        &self,
+        connection: &str,
+        group: &str,
+        tag: &str,
+    ) -> Result<MonitoredItemCounts, Error> {
+        validate_path(connection, group, tag)?;
+        let id = NodeId::new(self.namespace_index, format!("{connection}.{group}.{tag}"));
+        if !self.manager.inner().tags().read().contains_key(&id) {
+            return Err(Error::TagUpdate(format!("タグ {id} が見つかりません")));
+        }
+        Ok(self.manager.inner().monitored_items(&id))
     }
 
     /// 動的タグの AccessLevel と UserAccessLevel を切り替える。書き込みハンドラーが

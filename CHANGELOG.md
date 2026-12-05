@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-06
+
+サーバーに、試験用に購読（MonitoredItem）の登録をタグごとに観測する口を足す（banto-industrial#1415 のレビュー）。周期 Read は MonitoredItem を作らないので、クライアントが購読で値を取っているか周期 Read かをサーバー側で区別できる。
+取り込む側は `tag = "v0.3.6"` を使う。
+
+### 追加
+
+- サーバーの `RunningServer::monitored_items(connection, group, tag) -> Result<MonitoredItemCounts, Error>` と、`MonitoredItemCounts { created, live }`（`Copy`）。動的タグの Value 属性の MonitoredItem について、作成が成功した累計（再接続での再登録も 1 件ずつ数える）と、いまの数を返す。タグが無ければ `Error::TagUpdate`（`remove_tag` の間も同じ。同じ名前で再登録すれば数も戻る）。固定のサンプルタグは対象外。`live` はクライアントの `disconnect` で 0 に戻るが、突然の切断ではサーバーがセッションを期限切れにするまで減らない。
+- サーバーの node manager が `create_value_monitored_items`・`delete_monitored_items` をオーバーライドして数える（既定の初期値の読み出しは同じ）。
+
+### 変更
+
+- workspace の version を 0.3.6 にした。
+
 ## [0.3.5] - 2026-12-05
 
 クライアントの購読モードに、今の購読と値を保ったまま登録の末尾にノードを足す口を足す（ADR-0006 の 2026-12-05 追記）。
