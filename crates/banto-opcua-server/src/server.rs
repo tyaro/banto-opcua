@@ -434,8 +434,11 @@ impl RunningServer {
     /// Read は MonitoredItem を作らないので、どちらの経路で値を取っているかを
     /// サーバー側で区別できる。再接続での再登録は `created` を増やす。数えるのは
     /// 動的タグの Value 属性だけで、サンプルの固定タグ（`Speed` / `Running`）は
-    /// 対象外。`remove_tag` は MonitoredItem を保持するので、削除中は誤りになるが、
-    /// 同じ名前で再登録すれば数も戻る。タグが無ければ [`Error::TagUpdate`]。
+    /// 対象外。`created` は NodeManager が作成を受け付けた累計で、購読への登録の
+    /// 完了より前に数える。`remove_tag` で削除している間に作られた項目は数えず、
+    /// その解除も `live` を減らさない（数えた項目のハンドルだけを減らす）。削除前から
+    /// ある項目は保持され、同じ名前で再登録すれば数も戻る。タグが無ければ
+    /// [`Error::TagUpdate`]。
     pub fn monitored_items(
         &self,
         connection: &str,

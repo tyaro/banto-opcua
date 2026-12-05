@@ -6,7 +6,7 @@
 //! `BadNotWritable`。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
@@ -14,7 +14,7 @@ use std::{
 use async_trait::async_trait;
 use opcua::{
     server::{
-        CreateMonitoredItem,
+        CreateMonitoredItem, MonitoredItemHandle,
         address_space::{AccessLevel, AddressSpace, NodeType, user_access_level},
         diagnostics::NamespaceMetadata,
         node_manager::{
@@ -47,13 +47,17 @@ pub(crate) struct TagName {
 /// タグの Value の MonitoredItem（購読の監視項目）の登録数。試験・診断用。
 ///
 /// 周期 Read（Read サービス）は MonitoredItem を作らないので、購読か周期 Read かを
-/// 区別できる。数えるのは Value 属性の項目だけで、作成が成功したものに限る。
+/// 区別できる。数えるのは Value 属性の項目だけで、作成が成功し、その時点でタグが
+/// 登録されていたものに限る。`remove_tag` で削除している間に作られた項目は数えず、
+/// その解除も `live` を減らさない（同じ名前で戻した後に作った別の項目の数を守るため、
+/// 数えた項目のハンドルだけを減らす）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MonitoredItemCounts {
-    /// これまでに作られた MonitoredItem の累計。再接続での再登録も 1 件ずつ増える。
+    /// サーバーの NodeManager が作成を受け付けた累計（購読への登録の完了より前に数える）。
+    /// 再接続での再登録も 1 件ずつ増える。
     pub created: u64,
-    /// いま存在する MonitoredItem の数。作成で 1 増え、async-opcua が
-    /// `delete_monitored_items` を呼ぶたびに 1 減る。クライアントの `disconnect`
+    /// いま存在する、数えた MonitoredItem の数。作成で 1 増え、async-opcua が
+    /// 数えた項目について `delete_monitored_items` を呼ぶたびに 1 減る。クライアントの `disconnect`
     /// （購読の削除とセッションを閉じる要求）では 0 に戻る（`tests/monitored_item_counts.rs`）。
     /// クライアントのタスクを捨てただけの突然の切断では、サーバーがセッションを
     /// 期限切れにするまで減らない（試験では 200 秒待っても戻らなかった）ので、
@@ -99,10 +103,18 @@ pub(crate) fn node_manager(
                 name,
                 write,
                 tags: RwLock::new(HashMap::new()),
-                monitored: Mutex::new(HashMap::new()),
+                monitored: Mutex::new(MonitoredState::default()),
             }
         },
     )
+}
+
+/// 監視項目の数の台帳。数えたハンドルを覚え、削除ではそれだけを減らす。
+#[derive(Default)]
+struct MonitoredState {
+    counts: HashMap<NodeId, MonitoredItemCounts>,
+    /// 数えた項目のハンドル。削除中のタグで作った項目は入らない。
+    counted: HashSet<MonitoredItemHandle>,
 }
 
 pub(crate) struct TagNodeManagerImpl {
@@ -114,7 +126,7 @@ pub(crate) struct TagNodeManagerImpl {
     tags: RwLock<HashMap<NodeId, TagName>>,
     /// Value の MonitoredItem の数（ノードごと）。短い区間でしか持たない同期の
     /// ロックで、await をまたがない。
-    monitored: Mutex<HashMap<NodeId, MonitoredItemCounts>>,
+    monitored: Mutex<MonitoredState>,
 }
 
 impl TagNodeManagerImpl {
@@ -132,6 +144,7 @@ impl TagNodeManagerImpl {
         self.monitored
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .counts
             .get(node)
             .copied()
             .unwrap_or_default()
@@ -168,7 +181,7 @@ impl InMemoryNodeManagerImpl for TagNodeManagerImpl {
                 TimestampsToReturn::Both,
             )
             .await;
-        let mut created = Vec::new();
+        let mut created = Vec::new(); // (NodeId, 作成のハンドル)
         for (value, item) in values.into_iter().zip(items.iter_mut()) {
             if value.status() != StatusCode::BadAttributeIdInvalid {
                 item.set_initial_value(value);
@@ -177,30 +190,38 @@ impl InMemoryNodeManagerImpl for TagNodeManagerImpl {
             if item.status_code().is_good()
                 && item.item_to_monitor().attribute_id == AttributeId::Value
             {
-                created.push(item.item_to_monitor().node_id.clone());
+                created.push((item.item_to_monitor().node_id.clone(), item.handle()));
             }
         }
         // 外部名を持つ（登録中の）タグだけを数える。
         let tags = self.tags.read();
-        let mut counts = self
+        let mut state = self
             .monitored
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for node in created.into_iter().filter(|node| tags.contains_key(node)) {
-            let entry = counts.entry(node).or_default();
-            entry.created += 1;
-            entry.live += 1;
+        for (node, handle) in created
+            .into_iter()
+            .filter(|(node, _)| tags.contains_key(node))
+        {
+            if state.counted.insert(handle) {
+                let entry = state.counts.entry(node).or_default();
+                entry.created += 1;
+                entry.live += 1;
+            }
         }
     }
 
     async fn delete_monitored_items(&self, _context: &RequestContext, items: &[&MonitoredItemRef]) {
-        let mut counts = self
+        let mut state = self
             .monitored
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for item in items {
+            // 数えたハンドルだけを減らす。削除中のタグで作った項目は数えていないので、
+            // 同じ NodeId の別の項目の数を減らさない。
             if item.attribute() == AttributeId::Value
-                && let Some(entry) = counts.get_mut(item.node_id())
+                && state.counted.remove(&item.handle())
+                && let Some(entry) = state.counts.get_mut(item.node_id())
             {
                 entry.live = entry.live.saturating_sub(1);
             }

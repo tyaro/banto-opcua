@@ -169,3 +169,41 @@ async fn unknown_tags_and_fixed_tags_are_errors() {
     assert!(server.monitored_items("PLC", "G", "Nope").is_err());
     server.shutdown().await.expect("shutdown");
 }
+
+/// タグの削除中に作られた監視項目は数えない。その項目の解除が、同じ名前で戻した後に
+/// 作られた別の監視項目の数を減らしてはいけない（数えたハンドルだけを減らす）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_an_uncounted_item_does_not_decrement_a_later_one() {
+    let server = start(0).await;
+    let a = add_tag(&server, "A");
+    server.remove_tag("PLC", "G", "A").expect("remove tag");
+
+    // 削除中に作る監視項目（数えない）。
+    let during_removal = connect(ClientConfig::new(server.endpoint())).await;
+    during_removal
+        .monitor(std::slice::from_ref(&a))
+        .await
+        .expect("monitor while removed");
+
+    // 同じ名前で戻してから、別のクライアントで監視する（数える）。
+    add_tag(&server, "A");
+    let after_restore = connect(ClientConfig::new(server.endpoint())).await;
+    after_restore
+        .monitor(std::slice::from_ref(&a))
+        .await
+        .expect("monitor after restore");
+    assert_eq!(now(&server, "A"), counts(1, 1));
+
+    // 削除中に作った方だけを解除する。サーバーが解除を処理する猶予を置いてから確かめる
+    // （緑にするための待ちではなく、誤って減らす実装を捕まえるための猶予）。
+    during_removal.disconnect().await.expect("disconnect");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(now(&server, "A"), counts(1, 1));
+
+    after_restore.disconnect().await.expect("disconnect");
+    wait_until("残りの切断で live が 0 に戻る", || {
+        now(&server, "A") == counts(1, 0)
+    })
+    .await;
+    server.shutdown().await.expect("shutdown");
+}

@@ -12,7 +12,7 @@
 
 ### 追加
 
-- サーバーの `RunningServer::monitored_items(connection, group, tag) -> Result<MonitoredItemCounts, Error>` と、`MonitoredItemCounts { created, live }`（`Copy`）。動的タグの Value 属性の MonitoredItem について、作成が成功した累計（再接続での再登録も 1 件ずつ数える）と、いまの数を返す。タグが無ければ `Error::TagUpdate`（`remove_tag` の間も同じ。同じ名前で再登録すれば数も戻る）。固定のサンプルタグは対象外。`live` はクライアントの `disconnect` で 0 に戻るが、突然の切断ではサーバーがセッションを期限切れにするまで減らない。
+- サーバーの `RunningServer::monitored_items(connection, group, tag) -> Result<MonitoredItemCounts, Error>` と、`MonitoredItemCounts { created, live }`（`Copy`）。動的タグの Value 属性の MonitoredItem について、NodeManager が作成を受け付けた累計（購読への登録の完了より前に数える。再接続での再登録も 1 件ずつ数える）と、いまの数を返す。タグを `remove_tag` で削除している間に作られた項目は数えず、その解除も `live` を減らさない（数えた項目のハンドルを覚え、削除ではそれだけを減らす）。タグが無ければ `Error::TagUpdate`（`remove_tag` の間も同じ。同じ名前で再登録すれば数も戻る）。固定のサンプルタグは対象外。`live` はクライアントの `disconnect` で 0 に戻るが、突然の切断ではサーバーがセッションを期限切れにするまで減らない。
 - サーバーの node manager が `create_value_monitored_items`・`delete_monitored_items` をオーバーライドして数える（既定の初期値の読み出しは同じ）。
 
 ### 変更
