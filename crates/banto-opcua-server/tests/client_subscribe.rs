@@ -1,7 +1,9 @@
 //! クライアントの購読モード（ADR-0006）を、本リポジトリのサーバー相手に確かめる。
 
 use std::{
+    future::Future,
     num::NonZeroUsize,
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -496,4 +498,64 @@ async fn monitor_more_after_reconnect_recreates_one_subscription_for_all_nodes()
 
     client.disconnect().await.expect("client disconnects");
     restarted.shutdown().await.expect("server shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_monitor_more_rolls_back_and_its_leftover_item_does_not_feed_later_rows() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let b = add_tag(&server, "B", 2.0);
+    let c = add_tag(&server, "C", 3.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+    client
+        .monitor(std::slice::from_ref(&a))
+        .await
+        .expect("monitor");
+    wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+
+    // 1 回だけ poll して落とす: 表に行を足し、CreateMonitoredItems を送ったところで
+    // 呼び出しを取り消す。サーバーには B の MonitoredItem が残りうる。
+    let mut call = Box::pin(client.monitor_more(std::slice::from_ref(&b)));
+    let polled = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(polled.is_pending(), "応答の前に取り消す");
+    drop(call);
+    let readings = client.latest().await.expect("latest");
+    assert_eq!(readings.len(), 1, "取り消した呼び出しの行は残らない");
+    assert_eq!(readings[0].value, double(1.0));
+
+    // 同じ位置に C を足す。残った B の通知が C の行に入らないこと。
+    let statuses = client
+        .monitor_more(std::slice::from_ref(&c))
+        .await
+        .expect("monitor_more");
+    assert_eq!(statuses, vec![StatusCode::GOOD]);
+    wait_for(&client, |readings| readings[1].value == double(3.0)).await;
+    for value in [20.0, 21.0, 22.0] {
+        update_tag(&server, "B", value);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    update_tag(&server, "A", 10.0);
+    let readings = wait_for(&client, |readings| readings[0].value == double(10.0)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let readings_later = client.latest().await.expect("latest");
+    assert_eq!(readings.len(), 2);
+    assert_eq!(
+        readings_later[1].value,
+        double(3.0),
+        "C の行に B の値が混ざらない"
+    );
+    assert_eq!(readings_later[0].value, double(10.0));
+
+    // 取り消した後の C も、前からの A も、それぞれの値で更新される。
+    update_tag(&server, "C", 30.0);
+    let readings = wait_for(&client, |readings| readings[1].value == double(30.0)).await;
+    assert_eq!(readings[0].value, double(10.0));
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
 }

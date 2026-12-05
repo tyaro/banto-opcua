@@ -12,11 +12,13 @@
 
 ### 追加
 
-- クライアントの `ConnectedClient::monitor_more`。今の接続で購読が生きていれば、同じ購読に MonitoredItem を足し、前からのノードの値・StatusCode はそのまま保つ（`monitor` の呼び直しのように `BadWaitingForInitialData` に戻らない）。購読は 1 つのままなので、1 セッションに購読 1 つしか許さないサーバーでも `BadTooManySubscriptions` にならない。戻り値は足したノードごとの作成の StatusCode。`Err` のときは足した分を元に戻す。今の購読が無いとき（張り直した後など）は、足した並び全体で購読を作り直す。重複は除かない。
+- クライアントの `ConnectedClient::monitor_more`。今の接続で購読が生きていれば、同じ購読に MonitoredItem を足し、前からのノードの値・StatusCode はそのまま保つ（`monitor` の呼び直しのように `BadWaitingForInitialData` に戻らない）。購読は 1 つのままなので、1 セッションに購読 1 つしか許さないサーバーでも `BadTooManySubscriptions` にならない。戻り値は足したノードごとの作成の StatusCode。`Err` のとき・呼び出しを取り消した（future を drop した）ときは足した分を元に戻し、分けて送った作成の前の塊で作れた MonitoredItem は `DeleteMonitoredItems` で消す（ベストエフォート）。今の購読が無いとき（張り直した後など）は、足した並び全体で購読を作り直す。重複は除かない。
 - サーバーの `ServerConfig::with_max_subscriptions_per_session`（既定 10、async-opcua の既定）。超えた CreateSubscription は `BadTooManySubscriptions`。
 
 ### 変更
 
+- クライアントの購読モードの MonitoredItem の `client_handle` を、登録の位置 + 1 から、接続の中で単調に増える番号に変えた。表は `client_handle` から行を引き、知らない番号の通知は捨てる。作成のタイムアウトや取り消しでサーバーに残った MonitoredItem の通知が、後から同じ位置に足した別のノードの行に入らない。
+- 購読を作り直す口（`monitor`・`latest`）も、作っている途中で呼び出しを取り消したとき、次の `latest` で元の並びから作り直す。
 - workspace の version を 0.3.5 にした。
 
 ## [0.3.4] - 2026-11-26

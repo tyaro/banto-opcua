@@ -39,7 +39,7 @@ use crate::{
         ClientPki, EndpointInfo, check_server_certificate, classify_failure, endpoint_info,
         identity_token, select_endpoint,
     },
-    subscribe::{PublishSignals, Slot, Table},
+    subscribe::{ClientHandles, PublishSignals, Slot, Table},
     write::{ChunkWriteFailure, classify_response, error_of, outcomes_of},
 };
 
@@ -185,6 +185,7 @@ impl OpcUaClient {
             signals,
             monitored: tokio::sync::Mutex::new(None),
             registrations: AtomicU64::new(0),
+            handles: ClientHandles::default(),
             task: Some(task.disarm()),
             _client: client,
             _pki: pki,
@@ -455,6 +456,8 @@ pub struct ConnectedClient {
     monitored: tokio::sync::Mutex<Option<Monitored>>,
     /// 購読を作るたびに増える登録の番号。
     registrations: AtomicU64,
+    /// MonitoredItem の `client_handle`。接続の中で使い回さない。
+    handles: ClientHandles,
     task: Option<JoinHandle<()>>,
     _client: Client,
     _pki: ClientPki,
@@ -909,6 +912,14 @@ impl ConnectedClient {
     /// `Err`（切断、購読や `CreateMonitoredItems` のサービス全体のエラー）のときは、足した
     /// 行と登録を元に戻す。前からの購読・登録・値はそのまま残るので、同じノードで呼び直して
     /// よい。作成の途中で張り直したら [`Error::Disconnected`]。
+    ///
+    /// 戻すのはクライアントの表と登録だけではない。分けて送った作成の前の塊が通って後の塊が
+    /// 失敗したときは、応答で作成を確かめた MonitoredItem を `DeleteMonitoredItems` で消す
+    /// （ベストエフォート、失敗は無視）。タイムアウトや呼び出しの取り消し（future の drop）
+    /// でサーバー側の成否が分からない MonitoredItem は残ることがあるが、`client_handle` は
+    /// 接続の中で使い回さないので、その通知はどの行にも入らない（値を取り違えない）。残った
+    /// MonitoredItem は購読を作り直すか消すまでサーバーに残る。呼び出しを取り消したときも、
+    /// 足した行と登録は同じように戻る。
     pub async fn monitor_more(&self, nodes: &[NodeAddress]) -> Result<Vec<StatusCode>, Error> {
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
@@ -922,9 +933,12 @@ impl ConnectedClient {
             return self.resubscribe_with(&info, current, nodes).await;
         }
 
+        let subscription_id = current.subscription_id;
         let registration = self.table.lock().map_err(poisoned)?.registration;
-        let prepared = prepare_items(&info, &self.config.subscription, nodes, first, None);
+        let prepared = prepare_items(&info, &self.config.subscription, nodes, &self.handles, None);
         // 通知は作成の応答より先に届くことがあるので、作る前に行を足す（subscribe と同じ順）。
+        // 成功を確かめるまでは、失敗でも取り消し（drop）でも足した行を戻す。登録
+        // （`addresses`）は成功してから足す。
         if !self
             .table
             .lock()
@@ -935,34 +949,38 @@ impl ConnectedClient {
                 "購読の表が替わっていました。もう一度呼んでください".to_owned(),
             ));
         }
-        current.addresses.extend_from_slice(nodes);
-        let undo = |current: &mut Monitored| -> Result<(), Error> {
-            current.addresses.truncate(first);
-            self.table
-                .lock()
-                .map_err(poisoned)?
-                .truncate(registration, first);
-            Ok(())
+        let rows = AddedRows {
+            table: &self.table,
+            registration,
+            first,
         };
         let created = match self
-            .create_items(&info, current.subscription_id, &prepared.requests)
+            .create_items(&info, subscription_id, &prepared.requests)
             .await
         {
             Ok(created) => created,
-            Err(error) => {
-                undo(current)?;
+            Err(failure) => {
+                drop(rows);
+                if !failure.created.is_empty() && self.on_connection(info.generation) {
+                    let _ = self
+                        .session
+                        .delete_monitored_items(subscription_id, &failure.created)
+                        .await;
+                }
                 if !self.on_connection(info.generation) {
                     return Err(Error::Disconnected);
                 }
-                return Err(error);
+                return Err(failure.error);
             }
         };
         // 作っている間に張り直していたら、古い名前空間の番号で作ったかもしれない。
         // 足した分は取り消し、次の latest で前の並びから作り直す。
         if !self.on_connection(info.generation) {
-            undo(current)?;
+            drop(rows);
             return Err(Error::Disconnected);
         }
+        rows.keep();
+        current.addresses.extend_from_slice(nodes);
         let mut statuses = prepared.statuses;
         let mut table = self.table.lock().map_err(poisoned)?;
         for (position, status) in prepared.positions.into_iter().zip(created) {
@@ -972,8 +990,11 @@ impl ConnectedClient {
         Ok(statuses)
     }
 
-    /// [`Self::monitor_more`] の、今の購読が無いときの経路: 登録の末尾に足し、並び全体で
+    /// [`Self::monitor_more`] の、今の購読が無いときの経路: 登録の末尾に足した並び全体で
     /// 購読を作り直す（値は引き継がない）。`Err` なら登録を元に戻す。
+    ///
+    /// 作っている間は世代を合わなくしておき、失敗や取り消し（drop）のときは次の
+    /// [`Self::latest`] が元の並びから作り直す（表はもう新しい登録に替わっているため）。
     async fn resubscribe_with(
         &self,
         info: &ServerInfo,
@@ -985,27 +1006,20 @@ impl ConnectedClient {
             // 張り直した先では、新しい購読が古い購読と同じ ID になりうる（latest と同じ）。
             self.forget_subscription(current).await;
         }
-        current.addresses.extend_from_slice(nodes);
-        match self.subscribe(info, &current.addresses, None).await {
-            Ok((subscription_id, statuses)) => {
-                self.forget_subscription(current).await;
-                current.subscription_id = subscription_id;
-                current.generation = info.generation;
-                if !self.on_connection(info.generation) {
-                    // 表は足した並びのままだが、世代が合わないので次の latest で
-                    // 元の並びから作り直す。
-                    current.addresses.truncate(first);
-                    return Err(Error::Disconnected);
-                }
-                Ok(statuses[first..].to_vec())
-            }
-            Err(error) => {
-                // 表はもう新しい登録に替わっている。次の latest で元の並びから作り直す。
-                current.addresses.truncate(first);
-                current.generation = 0;
-                Err(error)
-            }
+        let mut addresses = current.addresses.clone();
+        addresses.extend_from_slice(nodes);
+        current.generation = 0;
+        let (subscription_id, statuses) = self.subscribe(info, &addresses, None).await?;
+        self.forget_subscription(current).await;
+        current.subscription_id = subscription_id;
+        if !self.on_connection(info.generation) {
+            // 表は足した並びのままだが、世代が合わないので次の latest で
+            // 元の並びから作り直す。
+            return Err(Error::Disconnected);
         }
+        current.addresses = addresses;
+        current.generation = info.generation;
+        Ok(statuses[first..].to_vec())
     }
 
     /// [`Self::monitor`] の本体（`monitored` のロックを持って呼ぶ）。
@@ -1015,23 +1029,16 @@ impl ConnectedClient {
         monitored: &mut Option<Monitored>,
         nodes: &[NodeAddress],
     ) -> Result<Vec<StatusCode>, Error> {
-        if let Some(previous) = monitored.as_mut()
-            && previous.generation != info.generation
-        {
-            // 張り直した後は、新しい購読が古い購読と同じ ID になりうる（latest と同じ）。
-            self.forget_subscription(previous).await;
-        }
-        let (subscription_id, statuses) = match self.subscribe(info, nodes, None).await {
-            Ok(created) => created,
-            Err(error) => {
-                // 前の登録は残す。表はもう新しい登録に替わっているので、次の latest で
-                // 前の並びから作り直すよう、世代を合わなくしておく。
-                if let Some(previous) = monitored.as_mut() {
-                    previous.generation = 0;
-                }
-                return Err(error);
+        if let Some(previous) = monitored.as_mut() {
+            if previous.generation != info.generation {
+                // 張り直した後は、新しい購読が古い購読と同じ ID になりうる（latest と同じ）。
+                self.forget_subscription(previous).await;
             }
-        };
+            // 前の登録は失敗しても残す。表は作る前に新しい登録に替わるので、失敗や取り消し
+            // （drop）のときは次の latest で前の並びから作り直すよう、世代を合わなくしておく。
+            previous.generation = 0;
+        }
+        let (subscription_id, statuses) = self.subscribe(info, nodes, None).await?;
         if let Some(mut previous) = monitored.take() {
             self.forget_subscription(&mut previous).await;
         }
@@ -1089,6 +1096,9 @@ impl ConnectedClient {
                 // 先に消す（サーバーには無いので Bad が返る）。
                 self.forget_subscription(current).await;
             }
+            // 表は作る前に新しい登録に替わる。失敗や取り消し（drop）のときは次の呼び出しで
+            // 必ず作り直すよう、作り終えるまで世代を合わなくしておく。
+            current.generation = 0;
             match self.subscribe(&info, &current.addresses, carried).await {
                 Ok((subscription_id, _)) => {
                     // 同じ接続の中では ID は重ならないので、新しい購読ができてから消す
@@ -1097,12 +1107,9 @@ impl ConnectedClient {
                     current.subscription_id = subscription_id;
                     current.generation = info.generation;
                 }
-                Err(error) => {
-                    // 表はもう新しい登録に替わっていて、古い購読の通知を受けない。
-                    // 次の呼び出しで必ず作り直すよう、世代を合わなくしておく。
-                    current.generation = 0;
-                    return Err(error);
-                }
+                // 表はもう新しい登録に替わっていて、古い購読の通知を受けない。世代は 0 の
+                // ままなので、次の呼び出しで必ず作り直す。
+                Err(error) => return Err(error),
             }
             if !self.on_connection(info.generation) {
                 return Err(Error::Disconnected);
@@ -1134,7 +1141,7 @@ impl ConnectedClient {
     ) -> Result<(u32, Vec<StatusCode>), Error> {
         let registration = self.registrations.fetch_add(1, Ordering::SeqCst) + 1;
         let settings = &self.config.subscription;
-        let prepared = prepare_items(info, settings, addresses, 0, carried);
+        let prepared = prepare_items(info, settings, addresses, &self.handles, carried);
         // 通知は作成の応答より先に届くことがあるので、作る前に表を入れ替える。
         self.signals.clear();
         self.table
@@ -1178,9 +1185,10 @@ impl ConnectedClient {
             .await
         {
             Ok(created) => created,
-            Err(error) => {
+            Err(failure) => {
+                // 作れた MonitoredItem も購読ごと消える。
                 let _ = self.session.delete_subscription(subscription_id).await;
-                return Err(error);
+                return Err(failure.error);
             }
         };
         let mut statuses = prepared.statuses;
@@ -1197,13 +1205,14 @@ impl ConnectedClient {
     /// 購読に MonitoredItem を作り、要求ごとの作成の StatusCode を要求の順に返す。
     ///
     /// 購読に入れられる数を超えた塊からあとは `BadTooManyMonitoredItems`（作れた分は
-    /// 監視する）。それ以外のサービス全体の失敗は `Err`（購読は消さない）。
+    /// 監視する）。それ以外のサービス全体の失敗は `Err`（購読も、前の塊で作れた
+    /// MonitoredItem も消さない。消すかは呼び出し側が [`CreateFailure::created`] で決める）。
     async fn create_items(
         &self,
         info: &ServerInfo,
         subscription_id: u32,
         requests: &[MonitoredItemCreateRequest],
-    ) -> Result<Vec<StatusCode>, Error> {
+    ) -> Result<Vec<StatusCode>, CreateFailure> {
         let mut chunk_size = info.max_monitored_items_per_call.load(Ordering::Relaxed);
         let result = send_in_chunks(
             requests,
@@ -1239,10 +1248,18 @@ impl ConnectedClient {
                 created.resize(requests.len(), StatusCode::BAD_TOO_MANY_MONITORED_ITEMS);
                 Ok(created)
             }
-            Err(err) => Err(Error::Subscribe(format!(
-                "MonitoredItem を作れませんでした: {}",
-                describe_failure(err.failure)
-            ))),
+            Err(err) => Err(CreateFailure {
+                created: err
+                    .done
+                    .iter()
+                    .filter(|item| item.result.status_code.is_good())
+                    .map(|item| item.result.monitored_item_id)
+                    .collect(),
+                error: Error::Subscribe(format!(
+                    "MonitoredItem を作れませんでした: {}",
+                    describe_failure(err.failure)
+                )),
+            }),
         }
     }
 
@@ -1353,6 +1370,39 @@ impl Drop for ConnectedClient {
     }
 }
 
+/// [`ConnectedClient::create_items`] の、サービス全体の失敗。
+struct CreateFailure {
+    error: Error,
+    /// 失敗より前の塊で、応答で作成を確かめた MonitoredItem の ID。
+    created: Vec<u32>,
+}
+
+/// [`ConnectedClient::monitor_more`] で表の末尾に足した行。成功を確かめて
+/// [`Self::keep`] するまでは、失敗でも呼び出しの取り消し（future の drop）でも、
+/// drop で足した行を戻す（`monitored` の tokio の Mutex を持ったまま drop されるので、
+/// ここでは同期の表のロックだけを取る）。
+struct AddedRows<'a> {
+    table: &'a std::sync::Mutex<Table>,
+    registration: u64,
+    /// 足す前の行の数。
+    first: usize,
+}
+
+impl AddedRows<'_> {
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for AddedRows<'_> {
+    fn drop(&mut self) {
+        self.table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .truncate(self.registration, self.first);
+    }
+}
+
 /// MonitoredItem を作る前の、行・要求・作成の StatusCode の下書き。
 struct PreparedItems {
     /// `addresses` の順の作成の StatusCode。作る行は Good のまま、作成の結果で置き換える。
@@ -1364,14 +1414,15 @@ struct PreparedItems {
     requests: Vec<MonitoredItemCreateRequest>,
 }
 
-/// `addresses` を登録の位置 `first` からの行として、MonitoredItem の作成の要求を組む。
-/// `client_handle` は登録の位置 + 1。`nsu=` を解決できないノードは作らずに
-/// `BadNodeIdUnknown` の行にする。`carried` は `addresses` の順のそれまでの値。
+/// `addresses` の行と、MonitoredItem の作成の要求を組む。`client_handle` は `handles` から
+/// 振る（登録の位置とは結び付けない。取り消した行の番号を後の行が使い回さないように）。
+/// `nsu=` を解決できないノードは作らずに `BadNodeIdUnknown` の行にする。`carried` は
+/// `addresses` の順のそれまでの値。
 fn prepare_items(
     info: &ServerInfo,
     settings: &SubscriptionSettings,
     addresses: &[NodeAddress],
-    first: usize,
+    handles: &ClientHandles,
     carried: Option<Vec<NodeReading>>,
 ) -> PreparedItems {
     let mut prepared = PreparedItems {
@@ -1391,7 +1442,8 @@ fn prepare_items(
         let carried = carried
             .as_ref()
             .and_then(|readings| readings.get(position).cloned());
-        prepared.slots.push(Slot::monitoring(carried));
+        let handle = handles.next();
+        prepared.slots.push(Slot::monitoring(carried, handle));
         prepared.positions.push(position);
         prepared.requests.push(MonitoredItemCreateRequest {
             item_to_monitor: ReadValueId {
@@ -1401,7 +1453,7 @@ fn prepare_items(
             },
             monitoring_mode: MonitoringMode::Reporting,
             requested_parameters: MonitoringParameters {
-                client_handle: u32::try_from(first + position + 1).unwrap_or(u32::MAX),
+                client_handle: handle,
                 sampling_interval: settings.sampling_interval.as_secs_f64() * 1000.0,
                 filter: ExtensionObject::null(),
                 queue_size: 1,
@@ -1514,5 +1566,49 @@ mod tests {
                 .is_empty()
         );
         assert!(namespace_array_from(data_value(Variant::Int32(1), None)).is_empty());
+    }
+
+    fn server_info() -> ServerInfo {
+        ServerInfo {
+            generation: 1,
+            namespace_array: vec!["http://opcfoundation.org/UA/".to_owned()],
+            max_nodes_per_read: AtomicUsize::new(10),
+            max_nodes_per_write: AtomicUsize::new(10),
+            max_monitored_items_per_call: AtomicUsize::new(10),
+            auth_token: UaNodeId::null(),
+        }
+    }
+
+    fn handles_of(prepared: &PreparedItems) -> Vec<u32> {
+        prepared
+            .requests
+            .iter()
+            .map(|request| request.requested_parameters.client_handle)
+            .collect()
+    }
+
+    #[test]
+    fn client_handles_are_not_reused_for_rows_added_at_the_same_position() {
+        // monitor_more が足した行を取り消し、同じ位置に足し直す場面。前の作成の
+        // MonitoredItem がサーバーに残っても、新しい行は別の番号で作る。
+        let info = server_info();
+        let settings = SubscriptionSettings::default();
+        let handles = ClientHandles::default();
+        let nodes: Vec<NodeAddress> = ["ns=0;i=2255", "nsu=urn:missing;s=a", "ns=0;i=2256"]
+            .iter()
+            .map(|text| text.parse().unwrap())
+            .collect();
+        let first = prepare_items(&info, &settings, &nodes, &handles, None);
+        let again = prepare_items(&info, &settings, &nodes, &handles, None);
+        let (first, again) = (handles_of(&first), handles_of(&again));
+        assert_eq!(first.len(), 2, "解決できないノードは作らない");
+        assert!(first.iter().chain(&again).all(|&handle| handle != 0));
+        assert!(
+            first.iter().all(|handle| !again.contains(handle)),
+            "同じ位置でも番号を使い回さない: {first:?} / {again:?}"
+        );
+        let slots = prepare_items(&info, &settings, &nodes, &handles, None).slots;
+        assert_eq!(slots[1].handle, 0);
+        assert_ne!(slots[0].handle, slots[2].handle);
     }
 }
