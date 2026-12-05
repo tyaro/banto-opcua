@@ -92,7 +92,7 @@ Issue 間の依存関係と実装順は [実装計画](docs/implementation-plan.
 | Phase 2 | タグレジストリ、アドレス空間、型・品質・時刻の写像、設定、管理 UI、Windows サービス | 主に banto-hub。写像の純関数は core |
 | Phase 3 | 証明書、SecurityPolicy、認証、トラスト、相互接続、ソーク。署名・暗号化、UserName、信頼の一覧、asyncua との相互接続は [#54](https://github.com/tyaro/banto-opcua/issues/54)（[ADR-0009](docs/adr/0009-phase3-security.md)）で実装。ソークと CTT は後続 | 本リポジトリとハブ |
 | Write | 利用者の書き込みハンドラーに通す Write（[ADR-0004](docs/adr/0004-write-through-host-handler.md)）。Hub 側は banto-industrial #653 | 本リポジトリとハブ |
-| クライアント | Hub のドライバ向けの Read / Write の部品（[ADR-0005](docs/adr/0005-client-as-hub-driver.md)、[#33](https://github.com/tyaro/banto-opcua/issues/33)）、署名・暗号化と UserName、サーバーの証明書の信頼の一覧、エンドポイントの一覧（[ADR-0009](docs/adr/0009-phase3-security.md)）と、購読で最新値を持つ購読モード（[ADR-0006](docs/adr/0006-client-subscription-latest-values.md)）、ノードの説明・単位・レンジを読む `read_metadata`（[ADR-0008](docs/adr/0008-tag-metadata-properties.md)）。ドライバ本体は banto-industrial #678 | 本リポジトリとハブ |
+| クライアント | Hub のドライバ向けの Read / Write の部品（[ADR-0005](docs/adr/0005-client-as-hub-driver.md)、[#33](https://github.com/tyaro/banto-opcua/issues/33)）、署名・暗号化と UserName、サーバーの証明書の信頼の一覧、エンドポイントの一覧（[ADR-0009](docs/adr/0009-phase3-security.md)）と、購読で最新値を持つ購読モード（[ADR-0006](docs/adr/0006-client-subscription-latest-values.md)。値と購読を保って末尾に足す `monitor_more` を含む）、ノードの説明・単位・レンジを読む `read_metadata`（[ADR-0008](docs/adr/0008-tag-metadata-properties.md)）。ドライバ本体は banto-industrial #678 | 本リポジトリとハブ |
 | 別 issue | Method、Event、Historical Access、クライアントの Browse | 未起票または別 issue |
 
 #201 の初期スコープ外はクライアント製品、Method、Event / Alarm、

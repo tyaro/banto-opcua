@@ -196,6 +196,10 @@ impl OpcUaServer {
         builder.limits_mut().subscriptions.min_sampling_interval_ms = 0.0;
         builder.limits_mut().operational.max_nodes_per_read = config.max_nodes_per_read.get();
         builder.limits_mut().operational.max_nodes_per_write = config.max_nodes_per_write.get();
+        builder
+            .limits_mut()
+            .subscriptions
+            .max_subscriptions_per_session = config.max_subscriptions_per_session.get();
         let (server, handle) = builder.build().map_err(Error::Build)?;
         let fixed_tags = FixedTags::register(&handle, &namespace_uri, config.sample_tags)?;
         let pki_dir = pki.path().to_path_buf();

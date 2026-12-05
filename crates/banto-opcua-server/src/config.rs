@@ -73,6 +73,11 @@ pub struct ServerConfig {
     /// 上限に達しているノードは、ハンドラーを呼ばずに `BadResourceUnavailable`
     /// にする。待ち行列にはしない（ADR-0004）。
     pub max_concurrent_writes: NonZeroUsize,
+    /// 1 セッションに作れる購読の数の上限。既定は 10（async-opcua の既定）。
+    ///
+    /// 超えた CreateSubscription は `BadTooManySubscriptions` で拒否する。購読を 1 つしか
+    /// 許さない機器を模して、クライアントの試験に使う。
+    pub max_subscriptions_per_session: NonZeroUsize,
     /// 開く SecurityPolicy（`None` 以外）。既定は [`SecurityPolicy::SECURE`] の 3 つ。
     ///
     /// [`Self::security_modes`] の各モードと組んでエンドポイントにする。`None` は
@@ -103,6 +108,7 @@ pub struct ServerConfig {
 const DEFAULT_MAX_NODES_PER_READ: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 const DEFAULT_MAX_NODES_PER_WRITE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 const DEFAULT_MAX_CONCURRENT_WRITES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+const DEFAULT_MAX_SUBSCRIPTIONS_PER_SESSION: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -120,6 +126,7 @@ impl Default for ServerConfig {
             max_nodes_per_read: DEFAULT_MAX_NODES_PER_READ,
             max_nodes_per_write: DEFAULT_MAX_NODES_PER_WRITE,
             max_concurrent_writes: DEFAULT_MAX_CONCURRENT_WRITES,
+            max_subscriptions_per_session: DEFAULT_MAX_SUBSCRIPTIONS_PER_SESSION,
             security_policies: SecurityPolicy::SECURE.to_vec(),
             security_modes: MessageSecurityMode::SECURE.to_vec(),
             none_endpoint: false,
@@ -200,6 +207,12 @@ impl ServerConfig {
     /// 1 回の Write で受け付けるノード数の上限を設定する。
     pub fn with_max_nodes_per_write(mut self, max: NonZeroUsize) -> Self {
         self.max_nodes_per_write = max;
+        self
+    }
+
+    /// 1 セッションに作れる購読の数の上限を設定する。
+    pub fn with_max_subscriptions_per_session(mut self, max: NonZeroUsize) -> Self {
+        self.max_subscriptions_per_session = max;
         self
     }
 
