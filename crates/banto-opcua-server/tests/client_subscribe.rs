@@ -1,6 +1,9 @@
 //! クライアントの購読モード（ADR-0006）を、本リポジトリのサーバー相手に確かめる。
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    num::NonZeroUsize,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use banto_opcua_client::{
     ClientConfig, ConnectedClient, Error as ClientError, NodeReading, OpcUaClient, ReconnectPolicy,
@@ -240,6 +243,256 @@ async fn automatic_reconnect_recreates_the_subscription_with_the_new_namespace_a
         readings[0].value == Some(ScalarValue::Double(42.5))
     })
     .await;
+
+    client.disconnect().await.expect("client disconnects");
+    restarted.shutdown().await.expect("server shuts down");
+}
+
+/// `PLC2.Cell1.<name>` のタグを Double の値で足し、その NodeAddress を返す。
+fn add_tag(server: &RunningServer, name: &str, value: f64) -> NodeAddress {
+    server
+        .add_tag_reading("PLC2", "Cell1", name, reading(value, SystemTime::now()))
+        .expect("add tag");
+    address(&format!("nsu={TAGS_URI};s=PLC2.Cell1.{name}"))
+}
+
+fn update_tag(server: &RunningServer, name: &str, value: f64) {
+    server
+        .update_tag_reading("PLC2", "Cell1", name, reading(value, SystemTime::now()))
+        .expect("update tag");
+}
+
+fn double(value: f64) -> Option<ScalarValue> {
+    Some(ScalarValue::Double(value))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_more_keeps_existing_values_while_adding_nodes() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let b = add_tag(&server, "B", 2.0);
+    let c = add_tag(&server, "C", 3.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+    client
+        .monitor(std::slice::from_ref(&a))
+        .await
+        .expect("monitor");
+    wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+
+    let statuses = client.monitor_more(&[b, c]).await.expect("monitor_more");
+    assert_eq!(statuses, vec![StatusCode::GOOD, StatusCode::GOOD]);
+    let readings = client.latest().await.expect("latest");
+    assert_eq!(readings.len(), 3);
+    assert_eq!(
+        (readings[0].value.clone(), readings[0].status),
+        (double(1.0), StatusCode::GOOD),
+        "前からのノードは、足した直後も値を保つ"
+    );
+
+    wait_for(&client, |readings| {
+        readings[1].value == double(2.0) && readings[2].value == double(3.0)
+    })
+    .await;
+    update_tag(&server, "A", 10.0);
+    update_tag(&server, "C", 30.0);
+    let readings = wait_for(&client, |readings| {
+        readings[0].value == double(10.0) && readings[2].value == double(30.0)
+    })
+    .await;
+    assert_eq!(readings[1].value, double(2.0));
+    assert!(
+        readings
+            .iter()
+            .all(|reading| reading.status == StatusCode::GOOD)
+    );
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_more_keeps_one_subscription_on_a_server_that_allows_only_one() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0)
+            .with_max_subscriptions_per_session(NonZeroUsize::MIN),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let b = add_tag(&server, "B", 2.0);
+    let c = add_tag(&server, "C", 3.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+
+    client
+        .monitor(std::slice::from_ref(&a))
+        .await
+        .expect("monitor");
+    wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+    let statuses = client
+        .monitor_more(std::slice::from_ref(&b))
+        .await
+        .expect("1 つ目の monitor_more は同じ購読に足す");
+    assert_eq!(statuses, vec![StatusCode::GOOD]);
+    let statuses = client
+        .monitor_more(std::slice::from_ref(&c))
+        .await
+        .expect("2 つ目の monitor_more も同じ購読に足す");
+    assert_eq!(statuses, vec![StatusCode::GOOD]);
+    update_tag(&server, "B", 20.0);
+    let readings = wait_for(&client, |readings| {
+        readings[0].value == double(1.0)
+            && readings[1].value == double(20.0)
+            && readings[2].value == double(3.0)
+    })
+    .await;
+    assert!(
+        readings
+            .iter()
+            .all(|reading| reading.status == StatusCode::GOOD)
+    );
+
+    // 上限が効いていることの確かめ: 和集合で monitor を呼ぶと、古い購読を残したまま
+    // 新しい購読を作るので断られる。
+    let err = client
+        .monitor(&[a, b, c])
+        .await
+        .expect_err("購読 1 つの上限で、作り直しは断られる");
+    assert!(
+        err.to_string().contains("BadTooManySubscriptions"),
+        "上限 1 で断られる: {err}"
+    );
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_more_reports_unknown_nodes_per_node() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let b = add_tag(&server, "B", 2.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+    client.monitor(&[a]).await.expect("monitor");
+    wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+
+    let statuses = client
+        .monitor_more(&[address("i=999999"), address("nsu=urn:missing;i=1"), b])
+        .await
+        .expect("monitor_more");
+    assert_eq!(
+        statuses,
+        vec![
+            StatusCode::GOOD,
+            StatusCode::BAD_NODE_ID_UNKNOWN,
+            StatusCode::GOOD
+        ],
+        "解決できない nsu= だけは作らずに BadNodeIdUnknown"
+    );
+    let readings = wait_for(&client, |readings| {
+        readings[1].status == StatusCode::BAD_NODE_ID_UNKNOWN && readings[3].value == double(2.0)
+    })
+    .await;
+    assert_eq!(
+        (readings[0].value.clone(), readings[0].status),
+        (double(1.0), StatusCode::GOOD)
+    );
+    assert_eq!(readings[2].status, StatusCode::BAD_NODE_ID_UNKNOWN);
+    assert_eq!(readings[2].value, None);
+    assert_eq!(readings[3].status, StatusCode::GOOD);
+
+    client.disconnect().await.expect("client disconnects");
+    server.shutdown().await.expect("server shuts down");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_more_fails_after_the_connection_is_lost() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let a = add_tag(&server, "A", 1.0);
+    let client = connect(ClientConfig::new(server.endpoint())).await;
+    client.monitor(&[a]).await.expect("monitor");
+    wait_for(&client, |readings| readings[0].status == StatusCode::GOOD).await;
+
+    server.shutdown().await.expect("server shuts down");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while client.latest().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("切断の後は接続ごとの失敗になる");
+    assert!(matches!(
+        client.monitor_more(&[address("i=2259")]).await,
+        Err(ClientError::Disconnected)
+    ));
+
+    client.disconnect().await.expect("disconnect after loss");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_more_after_reconnect_recreates_one_subscription_for_all_nodes() {
+    let server = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(0),
+    )
+    .await;
+    let port = server.local_addr().port();
+    let a = add_tag(&server, "A", 1.0);
+    let client = connect(ClientConfig::new(server.endpoint()).with_reconnect(
+        ReconnectPolicy::Automatic {
+            initial_delay: Duration::from_millis(200),
+            max_delay: Duration::from_secs(1),
+            max_retries: None,
+        },
+    ))
+    .await;
+    client.monitor(&[a]).await.expect("monitor");
+    wait_for(&client, |readings| readings[0].value == double(1.0)).await;
+
+    server.shutdown().await.expect("server shuts down");
+    let restarted = start(
+        ServerConfig::default()
+            .with_none_endpoint(true)
+            .with_port(port)
+            .with_max_subscriptions_per_session(NonZeroUsize::MIN),
+    )
+    .await;
+    add_tag(&restarted, "A", 5.0);
+    let b = add_tag(&restarted, "B", 6.0);
+    // latest を呼ばずに張り直しを待つ（latest は購読を作り直してしまう）。
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while client.read_server_state().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("張り直す");
+
+    let statuses = client.monitor_more(&[b]).await.expect("monitor_more");
+    assert_eq!(statuses, vec![StatusCode::GOOD]);
+    let readings = wait_for(&client, |readings| {
+        readings[0].value == double(5.0) && readings[1].value == double(6.0)
+    })
+    .await;
+    assert_eq!(readings.len(), 2);
+    update_tag(&restarted, "B", 7.0);
+    wait_for(&client, |readings| readings[1].value == double(7.0)).await;
 
     client.disconnect().await.expect("client disconnects");
     restarted.shutdown().await.expect("server shuts down");

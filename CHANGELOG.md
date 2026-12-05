@@ -5,6 +5,20 @@
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-05
+
+クライアントの購読モードに、今の購読と値を保ったまま登録の末尾にノードを足す口を足す（ADR-0006 の 2026-12-05 追記）。
+取り込む側は `tag = "v0.3.5"` を使う。
+
+### 追加
+
+- クライアントの `ConnectedClient::monitor_more`。今の接続で購読が生きていれば、同じ購読に MonitoredItem を足し、前からのノードの値・StatusCode はそのまま保つ（`monitor` の呼び直しのように `BadWaitingForInitialData` に戻らない）。購読は 1 つのままなので、1 セッションに購読 1 つしか許さないサーバーでも `BadTooManySubscriptions` にならない。戻り値は足したノードごとの作成の StatusCode。`Err` のときは足した分を元に戻す。今の購読が無いとき（張り直した後など）は、足した並び全体で購読を作り直す。重複は除かない。
+- サーバーの `ServerConfig::with_max_subscriptions_per_session`（既定 10、async-opcua の既定）。超えた CreateSubscription は `BadTooManySubscriptions`。
+
+### 変更
+
+- workspace の version を 0.3.5 にした。
+
 ## [0.3.4] - 2026-11-26
 
 pki の信頼の一覧の移行が、読めない印のファイルで起動を止める不具合を直す（#64、#65）。公開 API の変更はない。

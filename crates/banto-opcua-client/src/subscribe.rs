@@ -85,6 +85,23 @@ impl Table {
         }
     }
 
+    /// 同じ登録のまま、末尾に行を足す。既存の行・値・`lost` には触らない。登録が
+    /// 替わっていれば何もせず偽を返す。
+    pub(crate) fn extend(&mut self, registration: u64, slots: Vec<Slot>) -> bool {
+        if registration != self.registration {
+            return false;
+        }
+        self.slots.extend(slots);
+        true
+    }
+
+    /// [`Self::extend`] を取り消す: 同じ登録なら、前から `len` 行だけを残す。
+    pub(crate) fn truncate(&mut self, registration: u64, len: usize) {
+        if registration == self.registration {
+            self.slots.truncate(len);
+        }
+    }
+
     /// 作成の結果を行へ入れる。Bad の行は通知を受けなくなる。
     pub(crate) fn set_created(&mut self, registration: u64, position: usize, status: StatusCode) {
         if registration != self.registration || !status.is_bad() {
@@ -229,6 +246,50 @@ mod tests {
         assert!(table.lost);
         table.replace(4, Vec::new());
         assert!(!table.lost);
+    }
+
+    #[test]
+    fn extending_keeps_existing_rows_and_new_rows_wait_for_data() {
+        let mut table = table(1);
+        table.apply(1, 1, value(4.0));
+        table.set_created(1, 2, StatusCode::GOOD);
+        let before = table.readings();
+        assert!(table.extend(1, vec![Slot::monitoring(None), Slot::monitoring(None)]));
+        let readings = table.readings();
+        assert_eq!(&readings[..3], &before[..]);
+        assert_eq!(readings[0].value, Some(ScalarValue::Double(4.0)));
+        assert_eq!(readings[3].status, StatusCode::BAD_WAITING_FOR_INITIAL_DATA);
+        assert_eq!(readings[4].status, StatusCode::BAD_WAITING_FOR_INITIAL_DATA);
+        // 足した行も同じ登録の「位置 + 1」の通知で更新され、作成の失敗も入る。
+        table.apply(1, 4, value(7.0));
+        table.set_created(1, 4, StatusCode::BAD_TOO_MANY_MONITORED_ITEMS);
+        table.apply(1, 5, value(8.0));
+        let readings = table.readings();
+        assert_eq!(readings[3].value, Some(ScalarValue::Double(7.0)));
+        assert_eq!(readings[4].status, StatusCode::BAD_TOO_MANY_MONITORED_ITEMS);
+        assert_eq!(readings[0].value, Some(ScalarValue::Double(4.0)));
+    }
+
+    #[test]
+    fn extending_a_stale_registration_does_nothing() {
+        let mut table = table(2);
+        table.mark_lost(2);
+        assert!(!table.extend(1, vec![Slot::monitoring(None)]));
+        assert_eq!(table.slots.len(), 3);
+        assert!(table.extend(2, vec![Slot::monitoring(None)]));
+        assert!(table.lost, "足しても失った印は消さない");
+    }
+
+    #[test]
+    fn truncating_restores_only_the_previous_rows() {
+        let mut table = table(1);
+        table.apply(1, 1, value(4.0));
+        let before = table.readings();
+        assert!(table.extend(1, vec![Slot::monitoring(None)]));
+        table.truncate(0, 3);
+        assert_eq!(table.slots.len(), 4, "別の登録の取り消しは効かない");
+        table.truncate(1, 3);
+        assert_eq!(table.readings(), before);
     }
 
     #[test]

@@ -30,7 +30,8 @@ use opcua::{
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    ClientConfig, Error, NodeReading, ReconnectPolicy, WriteFailure, WriteOutcome,
+    ClientConfig, Error, NodeReading, ReconnectPolicy, SubscriptionSettings, WriteFailure,
+    WriteOutcome,
     chunk::{ChunkFailure, send_in_chunks},
     convert::{core_status_code, ua_node_id, variant_from_scalar},
     metadata::{self, NodeMetadata, Property},
@@ -876,16 +877,151 @@ impl ConnectedClient {
     /// - 作成に失敗したノードは、登録し直すまで [`Self::latest`] でもその StatusCode を返す。
     ///
     /// 接続ごとの失敗（切断、購読やサービス全体のエラー）は `Err`。
+    ///
+    /// 登録を丸ごと入れ替える口で、前の値は引き継がない（作り直した購読の最初の通知まで、
+    /// どのノードも `BadWaitingForInitialData`）。また新しい購読を先に作るので、作っている
+    /// 間は購読が 2 つになる。今の並びにノードを足していくだけなら
+    /// [`Self::monitor_more`] を使う（今の値を保ち、購読を 1 つに保つ）。
     pub async fn monitor(&self, nodes: &[NodeAddress]) -> Result<Vec<StatusCode>, Error> {
         let info = self.server_info().await?;
         let mut monitored = self.monitored.lock().await;
+        self.monitor_locked(&info, &mut monitored, nodes).await
+    }
+
+    /// 購読モード（ADR-0006）: 今の購読を保ったまま、登録の末尾にノードを足して監視する。
+    ///
+    /// 足したノードごとの MonitoredItem の作成の StatusCode を `nodes` の順に返す
+    /// （`nsu=` を解決できないノードは `BadNodeIdUnknown`、購読に入れられる数を超えた分は
+    /// `BadTooManyMonitoredItems`。[`Self::monitor`] と同じ）。その後の [`Self::latest`] は、
+    /// 前からのノードと足したノードを登録の順で返す。
+    ///
+    /// - 今の接続で購読が生きていれば、**同じ購読**に MonitoredItem を足す。前からの
+    ///   MonitoredItem・行・値には触らないので、値は途切れず、購読は 1 つのまま
+    ///   （1 セッションに購読 1 つしか許さないサーバーでも使える）。足した行は最初の通知まで
+    ///   `BadWaitingForInitialData`。
+    /// - まだ登録が無ければ [`Self::monitor`] と同じ（購読を作る）。
+    /// - 登録はあるが今の購読が無い（張り直した後、前の作成の失敗、購読を失った）ときは、
+    ///   足した並び全体で [`Self::latest`] と同じように購読を作り直す。張り直した後の古い
+    ///   値を使い回さないよう、このときは値を引き継がない。
+    ///
+    /// 重複は除かない。既に登録したノードを渡すと、新しい行として足す（呼び出し側で除く）。
+    ///
+    /// `Err`（切断、購読や `CreateMonitoredItems` のサービス全体のエラー）のときは、足した
+    /// 行と登録を元に戻す。前からの購読・登録・値はそのまま残るので、同じノードで呼び直して
+    /// よい。作成の途中で張り直したら [`Error::Disconnected`]。
+    pub async fn monitor_more(&self, nodes: &[NodeAddress]) -> Result<Vec<StatusCode>, Error> {
+        let info = self.server_info().await?;
+        let mut monitored = self.monitored.lock().await;
+        let Some(current) = monitored.as_mut() else {
+            return self.monitor_locked(&info, &mut monitored, nodes).await;
+        };
+        let first = current.addresses.len();
+        let lost = self.signals.lost() || self.table.lock().map_err(poisoned)?.lost;
+        let live = current.generation == info.generation && current.subscription_id != 0 && !lost;
+        if !live {
+            return self.resubscribe_with(&info, current, nodes).await;
+        }
+
+        let registration = self.table.lock().map_err(poisoned)?.registration;
+        let prepared = prepare_items(&info, &self.config.subscription, nodes, first, None);
+        // 通知は作成の応答より先に届くことがあるので、作る前に行を足す（subscribe と同じ順）。
+        if !self
+            .table
+            .lock()
+            .map_err(poisoned)?
+            .extend(registration, prepared.slots)
+        {
+            return Err(Error::Subscribe(
+                "購読の表が替わっていました。もう一度呼んでください".to_owned(),
+            ));
+        }
+        current.addresses.extend_from_slice(nodes);
+        let undo = |current: &mut Monitored| -> Result<(), Error> {
+            current.addresses.truncate(first);
+            self.table
+                .lock()
+                .map_err(poisoned)?
+                .truncate(registration, first);
+            Ok(())
+        };
+        let created = match self
+            .create_items(&info, current.subscription_id, &prepared.requests)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                undo(current)?;
+                if !self.on_connection(info.generation) {
+                    return Err(Error::Disconnected);
+                }
+                return Err(error);
+            }
+        };
+        // 作っている間に張り直していたら、古い名前空間の番号で作ったかもしれない。
+        // 足した分は取り消し、次の latest で前の並びから作り直す。
+        if !self.on_connection(info.generation) {
+            undo(current)?;
+            return Err(Error::Disconnected);
+        }
+        let mut statuses = prepared.statuses;
+        let mut table = self.table.lock().map_err(poisoned)?;
+        for (position, status) in prepared.positions.into_iter().zip(created) {
+            table.set_created(registration, first + position, status);
+            statuses[position] = status;
+        }
+        Ok(statuses)
+    }
+
+    /// [`Self::monitor_more`] の、今の購読が無いときの経路: 登録の末尾に足し、並び全体で
+    /// 購読を作り直す（値は引き継がない）。`Err` なら登録を元に戻す。
+    async fn resubscribe_with(
+        &self,
+        info: &ServerInfo,
+        current: &mut Monitored,
+        nodes: &[NodeAddress],
+    ) -> Result<Vec<StatusCode>, Error> {
+        let first = current.addresses.len();
+        if current.generation != info.generation {
+            // 張り直した先では、新しい購読が古い購読と同じ ID になりうる（latest と同じ）。
+            self.forget_subscription(current).await;
+        }
+        current.addresses.extend_from_slice(nodes);
+        match self.subscribe(info, &current.addresses, None).await {
+            Ok((subscription_id, statuses)) => {
+                self.forget_subscription(current).await;
+                current.subscription_id = subscription_id;
+                current.generation = info.generation;
+                if !self.on_connection(info.generation) {
+                    // 表は足した並びのままだが、世代が合わないので次の latest で
+                    // 元の並びから作り直す。
+                    current.addresses.truncate(first);
+                    return Err(Error::Disconnected);
+                }
+                Ok(statuses[first..].to_vec())
+            }
+            Err(error) => {
+                // 表はもう新しい登録に替わっている。次の latest で元の並びから作り直す。
+                current.addresses.truncate(first);
+                current.generation = 0;
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::monitor`] の本体（`monitored` のロックを持って呼ぶ）。
+    async fn monitor_locked(
+        &self,
+        info: &ServerInfo,
+        monitored: &mut Option<Monitored>,
+        nodes: &[NodeAddress],
+    ) -> Result<Vec<StatusCode>, Error> {
         if let Some(previous) = monitored.as_mut()
             && previous.generation != info.generation
         {
             // 張り直した後は、新しい購読が古い購読と同じ ID になりうる（latest と同じ）。
             self.forget_subscription(previous).await;
         }
-        let (subscription_id, statuses) = match self.subscribe(&info, nodes, None).await {
+        let (subscription_id, statuses) = match self.subscribe(info, nodes, None).await {
             Ok(created) => created,
             Err(error) => {
                 // 前の登録は残す。表はもう新しい登録に替わっているので、次の latest で
@@ -998,43 +1134,13 @@ impl ConnectedClient {
     ) -> Result<(u32, Vec<StatusCode>), Error> {
         let registration = self.registrations.fetch_add(1, Ordering::SeqCst) + 1;
         let settings = &self.config.subscription;
-        let mut statuses = vec![StatusCode::GOOD; addresses.len()];
-        let mut slots = Vec::with_capacity(addresses.len());
-        let mut positions = Vec::with_capacity(addresses.len());
-        let mut requests = Vec::with_capacity(addresses.len());
-        for (position, address) in addresses.iter().enumerate() {
-            let Some(node_id) = address.resolve(&info.namespace_array) else {
-                statuses[position] = StatusCode::BAD_NODE_ID_UNKNOWN;
-                slots.push(Slot::failed(StatusCode::BAD_NODE_ID_UNKNOWN));
-                continue;
-            };
-            let carried = carried
-                .as_ref()
-                .and_then(|readings| readings.get(position).cloned());
-            slots.push(Slot::monitoring(carried));
-            positions.push(position);
-            requests.push(MonitoredItemCreateRequest {
-                item_to_monitor: ReadValueId {
-                    node_id: ua_node_id(&node_id),
-                    attribute_id: AttributeId::Value as u32,
-                    ..Default::default()
-                },
-                monitoring_mode: MonitoringMode::Reporting,
-                requested_parameters: MonitoringParameters {
-                    client_handle: u32::try_from(position + 1).unwrap_or(u32::MAX),
-                    sampling_interval: settings.sampling_interval.as_secs_f64() * 1000.0,
-                    filter: ExtensionObject::null(),
-                    queue_size: 1,
-                    discard_oldest: true,
-                },
-            });
-        }
+        let prepared = prepare_items(info, settings, addresses, 0, carried);
         // 通知は作成の応答より先に届くことがあるので、作る前に表を入れ替える。
         self.signals.clear();
         self.table
             .lock()
             .map_err(poisoned)?
-            .replace(registration, slots);
+            .replace(registration, prepared.slots);
 
         let on_status = Arc::clone(&self.table);
         let on_value = Arc::clone(&self.table);
@@ -1067,9 +1173,40 @@ impl ConnectedClient {
             .await
             .map_err(|err| Error::Subscribe(format!("購読を作れませんでした: {err}")))?;
 
+        let created = match self
+            .create_items(info, subscription_id, &prepared.requests)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                let _ = self.session.delete_subscription(subscription_id).await;
+                return Err(error);
+            }
+        };
+        let mut statuses = prepared.statuses;
+        {
+            let mut table = self.table.lock().map_err(poisoned)?;
+            for (position, status) in prepared.positions.into_iter().zip(created) {
+                table.set_created(registration, position, status);
+                statuses[position] = status;
+            }
+        }
+        Ok((subscription_id, statuses))
+    }
+
+    /// 購読に MonitoredItem を作り、要求ごとの作成の StatusCode を要求の順に返す。
+    ///
+    /// 購読に入れられる数を超えた塊からあとは `BadTooManyMonitoredItems`（作れた分は
+    /// 監視する）。それ以外のサービス全体の失敗は `Err`（購読は消さない）。
+    async fn create_items(
+        &self,
+        info: &ServerInfo,
+        subscription_id: u32,
+        requests: &[MonitoredItemCreateRequest],
+    ) -> Result<Vec<StatusCode>, Error> {
         let mut chunk_size = info.max_monitored_items_per_call.load(Ordering::Relaxed);
         let result = send_in_chunks(
-            &requests,
+            requests,
             &mut chunk_size,
             is_too_many_operations,
             |chunk| async move {
@@ -1081,11 +1218,11 @@ impl ConnectedClient {
         .await;
         info.max_monitored_items_per_call
             .store(chunk_size, Ordering::Relaxed);
-        let created: Vec<StatusCode> = match result {
-            Ok(items) => items
+        match result {
+            Ok(items) => Ok(items
                 .iter()
                 .map(|item| core_status_code(item.result.status_code))
-                .collect(),
+                .collect()),
             // 購読に入れられる数を超えた塊からあとは作られていない。作れた分は監視する。
             Err(err)
                 if matches!(
@@ -1100,24 +1237,13 @@ impl ConnectedClient {
                     .map(|item| core_status_code(item.result.status_code))
                     .collect();
                 created.resize(requests.len(), StatusCode::BAD_TOO_MANY_MONITORED_ITEMS);
-                created
+                Ok(created)
             }
-            Err(err) => {
-                let _ = self.session.delete_subscription(subscription_id).await;
-                return Err(Error::Subscribe(format!(
-                    "MonitoredItem を作れませんでした: {}",
-                    describe_failure(err.failure)
-                )));
-            }
-        };
-        {
-            let mut table = self.table.lock().map_err(poisoned)?;
-            for (position, status) in positions.into_iter().zip(created) {
-                table.set_created(registration, position, status);
-                statuses[position] = status;
-            }
+            Err(err) => Err(Error::Subscribe(format!(
+                "MonitoredItem を作れませんでした: {}",
+                describe_failure(err.failure)
+            ))),
         }
-        Ok((subscription_id, statuses))
     }
 
     /// `ServerStatus/State` を読む。OPC UA では Running が 0。
@@ -1225,6 +1351,65 @@ impl Drop for ConnectedClient {
             task.abort();
         }
     }
+}
+
+/// MonitoredItem を作る前の、行・要求・作成の StatusCode の下書き。
+struct PreparedItems {
+    /// `addresses` の順の作成の StatusCode。作る行は Good のまま、作成の結果で置き換える。
+    statuses: Vec<StatusCode>,
+    /// `addresses` の順の表の行。
+    slots: Vec<Slot>,
+    /// 要求ごとの、`addresses` の中の位置。
+    positions: Vec<usize>,
+    requests: Vec<MonitoredItemCreateRequest>,
+}
+
+/// `addresses` を登録の位置 `first` からの行として、MonitoredItem の作成の要求を組む。
+/// `client_handle` は登録の位置 + 1。`nsu=` を解決できないノードは作らずに
+/// `BadNodeIdUnknown` の行にする。`carried` は `addresses` の順のそれまでの値。
+fn prepare_items(
+    info: &ServerInfo,
+    settings: &SubscriptionSettings,
+    addresses: &[NodeAddress],
+    first: usize,
+    carried: Option<Vec<NodeReading>>,
+) -> PreparedItems {
+    let mut prepared = PreparedItems {
+        statuses: vec![StatusCode::GOOD; addresses.len()],
+        slots: Vec::with_capacity(addresses.len()),
+        positions: Vec::with_capacity(addresses.len()),
+        requests: Vec::with_capacity(addresses.len()),
+    };
+    for (position, address) in addresses.iter().enumerate() {
+        let Some(node_id) = address.resolve(&info.namespace_array) else {
+            prepared.statuses[position] = StatusCode::BAD_NODE_ID_UNKNOWN;
+            prepared
+                .slots
+                .push(Slot::failed(StatusCode::BAD_NODE_ID_UNKNOWN));
+            continue;
+        };
+        let carried = carried
+            .as_ref()
+            .and_then(|readings| readings.get(position).cloned());
+        prepared.slots.push(Slot::monitoring(carried));
+        prepared.positions.push(position);
+        prepared.requests.push(MonitoredItemCreateRequest {
+            item_to_monitor: ReadValueId {
+                node_id: ua_node_id(&node_id),
+                attribute_id: AttributeId::Value as u32,
+                ..Default::default()
+            },
+            monitoring_mode: MonitoringMode::Reporting,
+            requested_parameters: MonitoringParameters {
+                client_handle: u32::try_from(first + position + 1).unwrap_or(u32::MAX),
+                sampling_interval: settings.sampling_interval.as_secs_f64() * 1000.0,
+                filter: ExtensionObject::null(),
+                queue_size: 1,
+                discard_oldest: true,
+            },
+        });
+    }
+    prepared
 }
 
 #[cfg(test)]
