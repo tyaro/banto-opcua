@@ -43,6 +43,9 @@ Read と 0 ms / 非ゼロの sampling interval の購読で、入力した Sourc
 保持する。サーバーの最小値を 0 ms に設定し、購読作成応答でも要求した間隔を確認する。
 遅延したサンプルの時刻を保持する async-opcua の修正は、MPL-2.0 の
 [別リポジトリ](https://github.com/tyaro/async-opcua/pull/1)で公開している。
+`RunningServer::monitored_items(接続, グループ, タグ)` は、動的タグの Value の
+MonitoredItem（購読の監視項目）の登録数（`created` 累計・`live` 現在数）を返す試験用の口で、
+値を購読で取っているか周期 Read で取っているかをサーバー側で区別できる（周期 Read は作らない）。
 この境界の理由は [ADR-0002](docs/adr/0002-dynamic-reading-boundary.md) に記す。
 `add_tag_reading_with_metadata` / `update_tag_metadata` は、タグの説明・単位・レンジ・
 二値の文言（`TagMetadata`）を、Description 属性と標準のプロパティ（EngineeringUnits・
