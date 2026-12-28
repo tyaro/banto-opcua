@@ -5,7 +5,10 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
 自分の証明書を時計のせいで作り直さないようにし、クライアントに、接続ごとに相手の証明書を固定する口を足す。知らない相手の証明書の保存に上限を付ける（ADR-0009 の 2026-12-28 の追記、banto-industrial#1017）。
+取り込む側は `tag = "v0.4.0"` を使う。互換でない変更は「変更」に 3 つある。
 
 ### 追加
 
@@ -28,6 +31,7 @@
 - `CertificateInfo` に項目 `sha256`（`Option`）が増えたので、`==` と `Hash` の対象も増える。`CertificateInfo::new` の引数は同じで、`with_sha256` で足す。
 - **互換でない変更:** クライアントの `Error::ServerCertificateUntrusted` と `Error::ServerCertificateInvalid` の `certificate` を `Box<CertificateInfo>` にした（要約が大きくなり、`Result` の失敗側が大きくなりすぎるため）。項目の読み方は同じで、値として取り出すときは `*certificate` にする。
 - **互換でない変更:** クライアントは、Sign で `ReconnectPolicy::Automatic` にする設定を、利用者と固定の有無によらず、接続の前にエラーにする（ADR-0009 の「自動再接続の制限」）。SignAndEncrypt にするか、自動再接続を止める。
+- workspace の version を 0.4.0 にした。
 
 ## [0.3.6] - 2026-12-06
 
@@ -218,7 +222,10 @@ ADR-0004 の書き込みハンドラーに通す Write を含む。
 - 自由関数 `endpoint_url` を公開 API から外した。`ServerConfig::endpoint_url` を使う。
 - `RunningServer::namespace_index()` を追加。`Error::TagUpdate` の表示文言をタグ操作全般に合わせた。
 
-[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/tyaro/banto-opcua/compare/v0.3.6...v0.4.0
+[0.3.6]: https://github.com/tyaro/banto-opcua/compare/v0.3.5...v0.3.6
+[0.3.5]: https://github.com/tyaro/banto-opcua/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/tyaro/banto-opcua/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/tyaro/banto-opcua/compare/v0.3.2...v0.3.3
 [0.3.1]: https://github.com/tyaro/banto-opcua/compare/v0.3.0...v0.3.2
