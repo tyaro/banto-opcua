@@ -171,14 +171,20 @@ pub(crate) fn select_endpoint(
 /// では理由を分けられず、両方が初対面ならサーバーの拒否が先に出る。そこで GetEndpoints で
 /// 受けた証明書を先に確かめる。
 ///
+/// - [`ClientConfig::expected_server_certificate`] と違えば、一覧で信頼していても
+///   [`Error::ServerCertificateMismatch`]。一覧に無ければ拒否の一覧へ置き（保留）、
+///   信頼の一覧には何も足さない。
 /// - 一覧に無ければ拒否の一覧へ置き（保留）、[`Error::ServerCertificateUntrusted`]。
 ///   [`ClientConfig::trust_all_server_certificates`] なら信頼の一覧へ置いて続ける。
 /// - 拒否の一覧にあれば [`Error::ServerCertificateUntrusted`]。
 /// - 信頼していても有効期間・ホスト名・ApplicationUri が合わなければ
 ///   [`Error::ServerCertificateInvalid`]。
 ///
-/// ここで通した証明書も、接続のときに async-opcua が改めて確かめる（チャネルの証明書と
-/// 同じであることを含む）。
+/// ここで通した証明書は、接続のときに async-opcua が改めて確かめる。SecureChannel を開く要求は
+/// `endpoint` の証明書の公開鍵で暗号化し、CreateSession の応答の証明書が `endpoint` のものと
+/// 違うか無ければ、利用者のトークンを送る ActivateSession の前に失敗する。自動再接続も同じ
+/// `endpoint` を使い、GetEndpoints をやり直さない。Sign の自動再接続は設定の検査で
+/// 断る（ADR-0009 の「自動再接続の制限」）。
 pub(crate) fn check_server_certificate(
     endpoint: &EndpointDescription,
     config: &ClientConfig,
@@ -192,6 +198,15 @@ pub(crate) fn check_server_certificate(
     let x509 = X509::from_der(&der)
         .map_err(|_| Error::Connect("サーバーの証明書を読めません".to_owned()))?;
     let list = TrustList::new(pki_dir);
+    if let Some(expected) = config.expected_server_certificate {
+        let certificate = certificate_info(&der).map_err(Error::Pki)?;
+        if certificate.sha256 != Some(expected) {
+            list.add_pending(&der).map_err(Error::Pki)?;
+            return Err(Error::ServerCertificateMismatch {
+                certificate: Box::new(certificate),
+            });
+        }
+    }
     let (certificate, state) = if config.trust_all_server_certificates {
         let certificate = list.add_trusted(&der).map_err(Error::Pki)?;
         (certificate, TrustState::Trusted)
@@ -199,7 +214,9 @@ pub(crate) fn check_server_certificate(
         list.add_pending(&der).map_err(Error::Pki)?
     };
     if state != TrustState::Trusted {
-        return Err(Error::ServerCertificateUntrusted { certificate });
+        return Err(Error::ServerCertificateUntrusted {
+            certificate: Box::new(certificate),
+        });
     }
     let problem = if !certificate.is_valid_at(SystemTime::now()) {
         Some(CertificateProblem::TimeInvalid)
@@ -217,7 +234,7 @@ pub(crate) fn check_server_certificate(
     };
     match problem {
         Some(problem) => Err(Error::ServerCertificateInvalid {
-            certificate,
+            certificate: Box::new(certificate),
             problem,
         }),
         None => Ok(()),
@@ -228,7 +245,8 @@ pub(crate) fn check_server_certificate(
 ///
 /// サーバーの証明書は [`check_server_certificate`] で通してあるので、証明書の失敗は
 /// サーバーがこちらの証明書を断ったものとみなす（GetEndpoints と接続の間にサーバーの
-/// 証明書が替わったときだけ、この見立ては外れる）。
+/// 証明書が替わったときだけ、この見立ては外れる。そのときも利用者のトークンは送られず、
+/// つなぎ直せば GetEndpoints で新しい証明書が見える）。
 pub(crate) fn classify_failure(status: UaStatusCode, config: &ClientConfig) -> Error {
     if matches!(
         status,
@@ -428,7 +446,7 @@ mod tests {
 
         let err = check_server_certificate(&endpoint, &config, &pki).expect_err("初対面");
         assert!(
-            matches!(&err, Error::ServerCertificateUntrusted { certificate } if *certificate == info),
+            matches!(&err, Error::ServerCertificateUntrusted { certificate } if **certificate == info),
             "{err}"
         );
         assert!(
@@ -460,6 +478,76 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// 固定と違う証明書は、信頼済みでも、全部を信頼する設定でも断り、信頼の一覧を変えない。
+    #[test]
+    fn pinned_certificate_overrides_the_trust_settings() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let (mut endpoint, info) = server(root.path(), "urn:banto:test:server");
+        let secure = ClientConfig::new("opc.tcp://127.0.0.1:4840/").with_security(
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        );
+        let pinned = info.sha256.expect("SHA-256");
+        let other = banto_opcua_core::CertificateSha256::new([7; 32]);
+        let mismatch = |result: Result<(), Error>| {
+            let err = result.expect_err("固定と違う");
+            assert!(
+                matches!(&err, Error::ServerCertificateMismatch { certificate } if **certificate == info),
+                "{err}"
+            );
+        };
+
+        let trust_all = secure.clone().with_trust_all_server_certificates(true);
+        let pki = root.path().join("trust-all");
+        let list = TrustList::new(&pki);
+        mismatch(check_server_certificate(
+            &endpoint,
+            &trust_all.clone().with_expected_server_certificate(other),
+            &pki,
+        ));
+        assert_eq!(
+            list.state_of(&info.thumbprint).expect("一覧"),
+            Some(TrustState::Rejected),
+            "保留にするだけで、信頼しない"
+        );
+        check_server_certificate(
+            &endpoint,
+            &trust_all.with_expected_server_certificate(pinned),
+            &pki,
+        )
+        .expect("固定と合えば通る");
+
+        let pki = root.path().join("listed");
+        let list = TrustList::new(&pki);
+        let listed = secure.with_pki_dir(&pki);
+        let matching = listed.clone().with_expected_server_certificate(pinned);
+        assert!(
+            matches!(
+                check_server_certificate(&endpoint, &matching, &pki),
+                Err(Error::ServerCertificateUntrusted { .. })
+            ),
+            "固定しても、一覧の信頼は要る"
+        );
+        list.trust(&info.thumbprint).expect("信頼する");
+        check_server_certificate(&endpoint, &matching, &pki).expect("両方そろえば通る");
+        mismatch(check_server_certificate(
+            &endpoint,
+            &listed.with_expected_server_certificate(other),
+            &pki,
+        ));
+        assert_eq!(
+            list.state_of(&info.thumbprint).expect("一覧"),
+            Some(TrustState::Trusted),
+            "ほかの接続のための信頼は残す"
+        );
+
+        // 発行者の証明書が後ろに続いても、先頭の 1 枚で比べる。
+        let mut chain = endpoint.server_certificate.value.clone().expect("DER");
+        chain.extend_from_within(..);
+        endpoint.server_certificate = opcua::types::ByteString::from(chain);
+        check_server_certificate(&endpoint, &matching, &pki).expect("先頭の証明書で比べる");
     }
 
     #[test]

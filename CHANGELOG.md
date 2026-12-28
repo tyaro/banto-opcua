@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+自分の証明書を時計のせいで作り直さないようにし、クライアントに、接続ごとに相手の証明書を固定する口を足す（ADR-0009 の 2026-12-28 の追記、banto-industrial#1017）。
+
+### 追加
+
+- pki の `regenerate_own_certificate(dir, identity)`（クライアントとサーバーのクレートからも、`ApplicationIdentity` と一緒に公開する）。管理者の操作で自分の鍵と証明書を作り直す。新しい組を作り終えてから置き換える。失敗は `RegenerateError` で返し、元の組がそのまま残った `Unchanged`（置き換えた証明書を復元できた場合を含む）と、復元にも失敗して組の状態が分からず、起動し直す前に確かめが要る `Inconsistent` を区別する。同じ `pki_dir` を複数のプロセスで共有しない（組のロックはプロセスの中だけ）。動いているサーバーは続けて起動し直す（起動し直すまで、新しい暗号化の接続は失敗する）。
+- サーバーの `ServerConfig::application_identity()`。`regenerate_own_certificate` に渡す、起動のときと同じ名乗り。
+- クライアントの `ClientConfig::with_expected_server_certificate(CertificateSha256)`。サーバーの証明書が違えば、信頼の一覧にあっても `trust_all_server_certificates` でも、SecureChannel を開く前に `Error::ServerCertificateMismatch { certificate }` を返す。信頼の一覧には何も足さない。SecurityPolicy `None` とは一緒に使えない。Sign で自動再接続にする組は、利用者と固定の有無によらず、設定の検査で断る（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
+- core の `CertificateSha256`（証明書の DER 全体の SHA-256）。16 進 64 桁の文字列から `parse` で作れ、大文字・小文字と区切り（`:`、空白）を問わない。`CertificateInfo::sha256` に載り、`OpcUaClient::endpoints` と `TrustList` の結果で見える。
+
+### 変更
+
+- `prepare_own_certificate`（サーバーの起動とクライアントの接続）は、自分の証明書が有効期間の外でも作り直さず、警告を出してそのまま使う。前は鍵ごと作り直し、時計が狂って起動するたびに拇印が変わっていた。期限が切れたら `CertificateInfo::is_valid_at` で見て、`regenerate_own_certificate` を呼ぶ。
+- ApplicationUri・ホストの変更や壊れたファイルで作り直すときも、新しい組を作り終えてから置き換える。同じプロセスの中では、組の確認と作り直しを 1 つずつ行う。
+- `CertificateInfo` に項目 `sha256`（`Option`）が増えたので、`==` と `Hash` の対象も増える。`CertificateInfo::new` の引数は同じで、`with_sha256` で足す。
+- **互換でない変更:** クライアントの `Error::ServerCertificateUntrusted` と `Error::ServerCertificateInvalid` の `certificate` を `Box<CertificateInfo>` にした（要約が大きくなり、`Result` の失敗側が大きくなりすぎるため）。項目の読み方は同じで、値として取り出すときは `*certificate` にする。
+- **互換でない変更:** クライアントは、Sign で `ReconnectPolicy::Automatic` にする設定を、利用者と固定の有無によらず、接続の前にエラーにする（ADR-0009 の「自動再接続の制限」）。SignAndEncrypt にするか、自動再接続を止める。
+
 ## [0.3.6] - 2026-12-06
 
 サーバーに、試験用に購読（MonitoredItem）の登録をタグごとに観測する口を足す（banto-industrial#1415 のレビュー）。周期 Read は MonitoredItem を作らないので、クライアントが購読で値を取っているか周期 Read かをサーバー側で区別できる。

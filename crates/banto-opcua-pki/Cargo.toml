@@ -13,6 +13,7 @@ rust-version.workspace = true
 [dependencies]
 async-opcua = { workspace = true }
 banto-opcua-core = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

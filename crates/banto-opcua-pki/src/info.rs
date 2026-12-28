@@ -2,11 +2,12 @@
 
 use std::time::{Duration, SystemTime};
 
-use banto_opcua_core::CertificateInfo;
+use banto_opcua_core::{CertificateInfo, CertificateSha256};
 use opcua::crypto::X509;
+use sha2::{Digest, Sha256};
 
 pub(crate) fn summarize(cert: &X509) -> CertificateInfo {
-    CertificateInfo::new(
+    let summary = CertificateInfo::new(
         thumbprint(cert),
         cert.subject_name(),
         cert.not_before()
@@ -15,7 +16,12 @@ pub(crate) fn summarize(cert: &X509) -> CertificateInfo {
         cert.not_after()
             .ok()
             .and_then(|time| system_time(time.timestamp())),
-    )
+    );
+    // 拇印と同じく、先頭の 1 枚の DER だけから作る（後ろに続く発行者の証明書は含めない）。
+    match cert.to_der() {
+        Ok(der) => summary.with_sha256(CertificateSha256::new(Sha256::digest(&der).into())),
+        Err(_) => summary,
+    }
 }
 
 /// 拇印は大文字の 16 進にそろえる（UaExpert などの表示と同じ）。

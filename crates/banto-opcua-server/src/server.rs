@@ -20,9 +20,7 @@ use banto_opcua_core::{
     CertificateInfo, DataType, MAX_STRING_BYTES, MappedValue, Quality, SampleTimestamps,
     TagMetadata,
 };
-use banto_opcua_pki::{
-    ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, TrustList, prepare_own_certificate,
-};
+use banto_opcua_pki::{CERTIFICATE_PATH, PRIVATE_KEY_PATH, TrustList, prepare_own_certificate};
 
 use crate::{
     Error, ServerConfig, ServerHandlers, TagReading, WriteHandler,
@@ -123,13 +121,8 @@ impl OpcUaServer {
         let path = normalize_endpoint_path(&config.endpoint_path);
         let endpoint_host = config.endpoint_host(local_addr);
         let endpoint = config.endpoint_url(local_addr);
-        let mut identity =
-            ApplicationIdentity::new(&config.application_name, &config.application_uri)
-                .with_host(&endpoint_host);
-        if !config.bind.is_unspecified() {
-            identity = identity.with_host(&config.bind.to_string());
-        }
-        let certificate = prepare_own_certificate(pki.path(), &identity).map_err(Error::Pki)?;
+        let certificate = prepare_own_certificate(pki.path(), &config.application_identity())
+            .map_err(Error::Pki)?;
         let certificate_der =
             std::fs::read(pki.path().join(CERTIFICATE_PATH)).map_err(Error::Pki)?;
 
@@ -278,6 +271,7 @@ impl RunningServer {
     }
 
     /// サーバーの証明書の要約。クライアントの管理者が拇印を照らし合わせるのに使う。
+    /// 有効期間の外でも起動するので、[`CertificateInfo::is_valid_at`] で見て知らせる。
     pub fn certificate(&self) -> &CertificateInfo {
         &self.certificate
     }

@@ -56,13 +56,21 @@ pub enum Error {
     #[error("サーバーの証明書を信頼していません（拇印 {}、{}）", certificate.thumbprint, certificate.subject)]
     ServerCertificateUntrusted {
         /// サーバーの証明書。
-        certificate: CertificateInfo,
+        certificate: Box<CertificateInfo>,
+    },
+    /// サーバーの証明書が、この接続に固定したもの
+    /// （[`crate::ClientConfig::expected_server_certificate`]）と違う。信頼の一覧にあっても
+    /// つながない。サーバーが証明書を作り直したか、別のサーバーにつながっている。
+    #[error("サーバーの証明書が、この接続に固定したものと違います（拇印 {}、{}）", certificate.thumbprint, certificate.subject)]
+    ServerCertificateMismatch {
+        /// サーバーが示した証明書。
+        certificate: Box<CertificateInfo>,
     },
     /// サーバーの証明書を信頼しているが、検査を通らなかった。
     #[error("サーバーの証明書が使えません: {problem}（拇印 {}）", certificate.thumbprint)]
     ServerCertificateInvalid {
         /// サーバーの証明書。
-        certificate: CertificateInfo,
+        certificate: Box<CertificateInfo>,
         /// 通らなかった理由。
         problem: CertificateProblem,
     },

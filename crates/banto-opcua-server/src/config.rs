@@ -7,6 +7,7 @@ use std::{
 };
 
 use banto_opcua_core::{MessageSecurityMode, SecurityPolicy};
+use banto_opcua_pki::ApplicationIdentity;
 
 /// OPC UA サーバーの待受設定。
 ///
@@ -47,8 +48,9 @@ pub struct ServerConfig {
     ///
     /// 未設定なら起動ごとに一時ディレクトリへ作り、停止で消す。そのときは信頼の一覧も
     /// 起動ごとに空から始まるので、試験のほかは設定する。設定すると、鍵と証明書が
-    /// 無いか、ApplicationUri・公開ホストが載っていないか、有効期間の外のときだけ作り、
-    /// 以降の起動では再利用する。ディレクトリが無ければ作る。片方だけ残っていたら消して
+    /// 無いか、ApplicationUri・公開ホストが載っていないときだけ作り、以降の起動では
+    /// 再利用する。有効期間の外でも作り直さず、警告を出して起動する（管理者の操作で
+    /// [`crate::regenerate_own_certificate`]）。ディレクトリが無ければ作る。片方だけ残っていたら消して
     /// 組で作り直す。存在を確かめられない（権限エラーなど）ときは何も消さず、
     /// 起動を止める。書き込めないなどで組を作れなかったときも起動を止める。
     ///
@@ -320,6 +322,19 @@ impl ServerConfig {
             .map(str::to_owned)
             .unwrap_or_else(|| bound.ip().to_string());
         format_endpoint_host(&raw)
+    }
+
+    /// 自分の証明書に載せる名乗り。ApplicationName・ApplicationUri と、公開するホスト、
+    /// 待受のアドレス。管理者の操作で [`crate::regenerate_own_certificate`] に渡す。
+    pub fn application_identity(&self) -> ApplicationIdentity {
+        let host = self.endpoint_host(SocketAddr::new(self.bind, self.port));
+        let identity = ApplicationIdentity::new(&self.application_name, &self.application_uri)
+            .with_host(&host);
+        if self.bind.is_unspecified() {
+            identity
+        } else {
+            identity.with_host(&self.bind.to_string())
+        }
     }
 
     /// 実際に bind したポートと、公開するホストから URL を作る。

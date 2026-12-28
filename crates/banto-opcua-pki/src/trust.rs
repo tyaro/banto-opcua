@@ -295,7 +295,7 @@ fn legacy_file_name(cert: &X509) -> Option<String> {
 /// 同じ証明書を並行して置く操作があっても、互いの一時ファイルには触らない。名前の
 /// 変更に失敗しても、`path` が既に正しい中身なら（ほかの操作が先に置いた）成功とする。
 /// 失敗したときは自分の一時ファイルだけを消す。
-fn write_verified(path: &Path, der: &[u8]) -> io::Result<()> {
+pub(crate) fn write_verified(path: &Path, der: &[u8]) -> io::Result<()> {
     if holds(path, der)? {
         return Ok(());
     }
@@ -328,7 +328,7 @@ fn write_verified(path: &Path, der: &[u8]) -> io::Result<()> {
 /// 開いている・消している途中のファイルへの読み書き・名前の変更・削除は、一時的に
 /// `PermissionDenied`（共有違反）になる。そのときだけ、短い間を置いて試し直す。
 /// Unix の `PermissionDenied` は本当の権限の問題なので、試し直さずにそのまま返す。
-fn retry_shared<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_shared<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     const ATTEMPTS: u32 = if cfg!(windows) { 50 } else { 1 };
     let mut attempt = 1;
     loop {

@@ -3,7 +3,7 @@
 //! サーバーとクライアントの設定、エンドポイントの一覧、証明書の信頼の一覧、
 //! 利用者名の照合で使う。プロトコル実装の型は持たない。
 
-use std::{fmt, time::SystemTime};
+use std::{fmt, str::FromStr, time::SystemTime};
 
 /// SecurityPolicy。署名と暗号化の算法の組。
 ///
@@ -197,12 +197,82 @@ impl fmt::Display for UserRejection {
     }
 }
 
+/// 証明書の DER 全体の SHA-256。接続の相手を 1 枚に固定するのに使う（ADR-0009）。
+///
+/// 証明書の列（チェーン）では先頭の 1 枚のもの。文字列にすると大文字の 16 進 64 桁に
+/// なり、[`FromStr`] で戻せる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CertificateSha256([u8; 32]);
+
+impl CertificateSha256 {
+    pub const fn new(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for CertificateSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02X}"))
+    }
+}
+
+/// [`CertificateSha256`] の解析の失敗。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CertificateSha256Error {
+    /// 16 進の数字と区切り（`:`、空白）のほかの文字がある。
+    InvalidCharacter,
+    /// 区切りを除いて 64 桁でない。
+    InvalidLength,
+}
+
+impl fmt::Display for CertificateSha256Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCharacter => "証明書の SHA-256 は 16 進の数字で指定してください",
+            Self::InvalidLength => "証明書の SHA-256 は 16 進 64 桁で指定してください",
+        })
+    }
+}
+
+impl std::error::Error for CertificateSha256Error {}
+
+impl FromStr for CertificateSha256 {
+    type Err = CertificateSha256Error;
+
+    /// 16 進 64 桁を解析する。大文字・小文字は問わず、`:` と空白は区切りとして無視する
+    /// （機器の画面や道具の表示をそのまま貼れるように）。
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let digits = text
+            .chars()
+            .filter(|c| *c != ':' && !c.is_whitespace())
+            .map(|c| c.to_digit(16).and_then(|digit| u8::try_from(digit).ok()))
+            .collect::<Option<Vec<u8>>>()
+            .ok_or(CertificateSha256Error::InvalidCharacter)?;
+        let mut digest = [0; 32];
+        if digits.len() != 2 * digest.len() {
+            return Err(CertificateSha256Error::InvalidLength);
+        }
+        for (byte, pair) in digest.iter_mut().zip(digits.as_chunks::<2>().0) {
+            *byte = (pair[0] << 4) | pair[1];
+        }
+        Ok(Self(digest))
+    }
+}
+
 /// 証明書の、利用する側が画面に出すための要約。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct CertificateInfo {
     /// DER の SHA-1 を大文字の 16 進で並べた拇印。信頼の一覧で証明書を指すのに使う。
     pub thumbprint: String,
+    /// DER の SHA-256。画面で見比べ、接続の相手を固定する値として保存するのに使う。
+    /// banto-opcua が証明書から作った要約には必ずある。
+    pub sha256: Option<CertificateSha256>,
     /// Subject の識別名。
     pub subject: String,
     /// 有効期間の始まり。読めなければ `None`。
@@ -220,10 +290,17 @@ impl CertificateInfo {
     ) -> Self {
         Self {
             thumbprint: thumbprint.into(),
+            sha256: None,
             subject: subject.into(),
             not_before,
             not_after,
         }
+    }
+
+    /// DER の SHA-256 を載せる。
+    pub fn with_sha256(mut self, sha256: CertificateSha256) -> Self {
+        self.sha256 = Some(sha256);
+        self
     }
 
     /// `now` が有効期間に入っているか。期間を読めない証明書は有効としない。
@@ -269,6 +346,39 @@ mod tests {
         );
         assert!(!format!("{login:?}").contains("secret"));
         assert_eq!(login.password.expose(), "secret");
+    }
+
+    #[test]
+    fn certificate_sha256_accepts_common_notations_only() {
+        let digest = CertificateSha256::new(std::array::from_fn(|i| (i * 8 + 3) as u8));
+        let plain = digest.to_string();
+        assert_eq!(plain.len(), 64);
+        assert!(plain.starts_with("030B13"));
+        let pairs: Vec<_> = (0..32).map(|i| &plain[2 * i..2 * i + 2]).collect();
+        for text in [
+            plain.clone(),
+            plain.to_ascii_lowercase(),
+            pairs.join(":"),
+            format!(" {}\n", pairs.join(" ")),
+        ] {
+            assert_eq!(text.parse(), Ok(digest), "{text}");
+        }
+        for (text, error) in [
+            (String::new(), CertificateSha256Error::InvalidLength),
+            (plain[1..].to_owned(), CertificateSha256Error::InvalidLength),
+            (
+                plain[..40].to_owned(),
+                CertificateSha256Error::InvalidLength,
+            ),
+            (format!("{plain}00"), CertificateSha256Error::InvalidLength),
+            (
+                format!("{}G", &plain[1..]),
+                CertificateSha256Error::InvalidCharacter,
+            ),
+            (pairs.join("-"), CertificateSha256Error::InvalidCharacter),
+        ] {
+            assert_eq!(text.parse::<CertificateSha256>(), Err(error), "{text}");
+        }
     }
 
     #[test]

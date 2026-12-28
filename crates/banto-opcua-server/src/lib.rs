@@ -35,20 +35,24 @@ pub use security::{AuthenticateFuture, SecurityEvent, SecurityEventKind, UserAut
 pub use server::{OpcUaServer, RunningServer};
 pub use tag_manager::MonitoredItemCounts;
 
-/// 証明書の信頼の一覧（ADR-0009）。クライアントのクレートと同じ型。
-pub use banto_opcua_pki::{TrustList, TrustState, TrustedCertificate};
+/// 自分の証明書の作り直しと、証明書の信頼の一覧（ADR-0009）。クライアントのクレートと同じもの。
+pub use banto_opcua_pki::{
+    ApplicationIdentity, RegenerateError, TrustList, TrustState, TrustedCertificate,
+    regenerate_own_certificate,
+};
 pub use write::{WriteFuture, WriteHandler};
 
 /// タグノードの語彙。プロトコル実装の型ではなく core の型を公開する。
 pub mod model {
     #[doc(inline)]
     pub use banto_opcua_core::{
-        AccessLevel, CertificateInfo, DataType, EngineeringUnits, EuRange, Identifier,
-        MAX_STRING_BYTES, MappedReading, MappedValue, MessageSecurityMode, MetadataError,
-        MetadataShape, NodeClass, NodeId, Password, Quality, SampleTimestamps, SecurityPolicy,
-        StatusCode, TagMetadata, TagType, TwoStateLabels, UNECE_UNITS_NAMESPACE_URI, UserNameLogin,
-        UserRejection, ValueScaling, VariableNode, VariableType, WriteClient, WritePrincipal,
-        WriteRejection, WriteRequest, publish_data_type, status_code_for_write_rejection,
+        AccessLevel, CertificateInfo, CertificateSha256, DataType, EngineeringUnits, EuRange,
+        Identifier, MAX_STRING_BYTES, MappedReading, MappedValue, MessageSecurityMode,
+        MetadataError, MetadataShape, NodeClass, NodeId, Password, Quality, SampleTimestamps,
+        SecurityPolicy, StatusCode, TagMetadata, TagType, TwoStateLabels,
+        UNECE_UNITS_NAMESPACE_URI, UserNameLogin, UserRejection, ValueScaling, VariableNode,
+        VariableType, WriteClient, WritePrincipal, WriteRejection, WriteRequest, publish_data_type,
+        status_code_for_write_rejection,
     };
 }
 
