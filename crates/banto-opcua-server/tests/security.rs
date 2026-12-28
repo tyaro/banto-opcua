@@ -5,11 +5,13 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 use banto_opcua_client::{
-    ClientConfig, Error as ClientError, OpcUaClient, TrustList, TrustState,
+    ApplicationIdentity, ClientConfig, Error as ClientError, OpcUaClient, TrustList, TrustState,
     model::{MessageSecurityMode, NodeAddress, ScalarValue, SecurityPolicy, UserTokenType},
+    regenerate_own_certificate,
 };
 use banto_opcua_server::{
     AuthenticateFuture, OpcUaServer, RunningServer, SecurityEventKind, ServerConfig,
@@ -190,6 +192,104 @@ async fn certificates_are_trusted_explicitly_on_both_sides() {
         matches!(err, ClientError::ClientCertificateRejected(_)),
         "{err}"
     );
+    server.shutdown().await.expect("停止する");
+}
+
+/// 知らないクライアントが続けて何種類来ても、保存は頻度の枠までで、信頼した相手の接続と
+/// 読取りは続く。保留に出たものは、信頼すると次の接続で通る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_unknown_clients_is_stored_within_the_limit() {
+    const UNKNOWN: usize = 6;
+
+    let root = tempfile::tempdir().expect("試験用ディレクトリ");
+    let server = OpcUaServer::start(
+        ServerConfig::default()
+            .with_port(0)
+            .with_pki_dir(root.path().join("server")),
+    )
+    .await
+    .expect("サーバーを起動する");
+    // 鍵を先に作っておき、接続だけを短い間に重ねる。
+    let mut clients: Vec<_> = (0..=UNKNOWN)
+        .map(|index| {
+            let pki = root.path().join(format!("client-{index}"));
+            let config = secure(server.endpoint(), &pki);
+            let certificate = regenerate_own_certificate(
+                &pki,
+                &ApplicationIdentity::new(&config.application_name, &config.application_uri),
+            )
+            .expect("クライアントの証明書を作る");
+            TrustList::new(&pki)
+                .add_trusted(server.certificate_der())
+                .expect("サーバーの証明書を信頼する");
+            (config, certificate, pki)
+        })
+        .collect();
+    let (trusted_config, _, trusted_pki) = clients.pop().expect("信頼するクライアント");
+    server
+        .trust_list()
+        .add_trusted(&std::fs::read(trusted_pki.join("own/cert.der")).expect("DER"))
+        .expect("前もって信頼する");
+    let trusted = OpcUaClient::connect_with(trusted_config.clone())
+        .await
+        .expect("信頼した相手は接続できる");
+
+    let started = Instant::now();
+    let attempts: Vec<_> = clients
+        .iter()
+        .map(|(config, _, _)| tokio::spawn(OpcUaClient::connect_with(config.clone())))
+        .collect();
+    let mut reads = 0;
+    while reads == 0 || !attempts.iter().all(tokio::task::JoinHandle::is_finished) {
+        assert_eq!(trusted.read_server_state().await.expect("読める"), 0);
+        reads += 1;
+    }
+    for attempt in attempts {
+        let err = attempt
+            .await
+            .expect("タスク")
+            .expect_err("知らない相手は断る");
+        assert!(
+            matches!(err, ClientError::ClientCertificateRejected(_)),
+            "{err}"
+        );
+    }
+    let slots = started.elapsed().as_secs() + 1;
+    let pending: Vec<_> = server
+        .trust_list()
+        .certificates()
+        .expect("一覧を読む")
+        .into_iter()
+        .filter(|listed| listed.state == TrustState::Rejected)
+        .collect();
+    assert!(!pending.is_empty(), "最初の 1 枚は保留に出る");
+    assert!(
+        pending.len() as u64 <= slots,
+        "{} 枚 / {slots} 枠",
+        pending.len()
+    );
+    OpcUaClient::connect_with(trusted_config)
+        .await
+        .expect("信頼した相手は新しく接続できる")
+        .disconnect()
+        .await
+        .expect("切断する");
+
+    server
+        .trust_list()
+        .trust(&pending[0].info.thumbprint)
+        .expect("信頼する");
+    let (config, _, _) = clients
+        .into_iter()
+        .find(|(_, certificate, _)| *certificate == pending[0].info)
+        .expect("来たクライアントのどれか");
+    OpcUaClient::connect_with(config)
+        .await
+        .expect("信頼すれば次の接続で通る")
+        .disconnect()
+        .await
+        .expect("切断する");
+    trusted.disconnect().await.expect("切断する");
     server.shutdown().await.expect("停止する");
 }
 

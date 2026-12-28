@@ -1,14 +1,20 @@
 //! 相手の証明書の信頼の一覧（ADR-0009）。
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, TryLockError},
+    time::Instant,
 };
 
 use banto_opcua_core::CertificateInfo;
 use opcua::crypto::X509;
 
-use crate::info;
+use crate::{
+    info,
+    limit::{self, DirState, NotStored},
+};
 
 const TRUSTED_DIR: &str = "trusted";
 const REJECTED_DIR: &str = "rejected";
@@ -19,7 +25,8 @@ const REJECTED_DIR: &str = "rejected";
 pub enum TrustState {
     /// `trusted/` にある。有効期間の中なら接続を受け付ける。
     Trusted,
-    /// `rejected/` にある。初めて来た証明書もここに置かれ、管理者が信頼に移すまで断る。
+    /// `rejected/` にある。初めて来た証明書もここに置かれ（上限は [`TrustList`]）、
+    /// 管理者が信頼に移すまで断る。
     Rejected,
 }
 
@@ -45,6 +52,27 @@ pub struct TrustedCertificate {
 /// 証明書は、async-opcua と同じく拒否として扱う。移す途中で止まっても、信頼の側に
 /// 倒れない順で書く。正規の名前でないファイル（旧い `CN [拇印].der` の名前を含む）は
 /// 一覧にも判定にも使わず、[`Self::migrate`] が正規の名前へ移す。
+///
+/// # 拒否の一覧の上限
+///
+/// 知らない相手は認証の前に証明書を送れるので、自動の保存（サーバーが受けた知らない
+/// 証明書と [`Self::add_pending`]）は、保存する前に次で止める。止めても相手を断ることは
+/// 変わらず、一覧に出ないだけになる。
+///
+/// - 1 枚は DER で 16 KiB まで。
+/// - 新しい保存は、同じ `pki_dir` で 1 秒に 1 枚まで。
+/// - `rejected/` の正規の名前の証明書は 100 枚まで。いっぱいなら古いもの（更新時刻、
+///   同じなら名前の順）から入れ替える。`trusted/` にもある証明書は、拒否の側だけ
+///   消すと信頼に変わるので消さない。消してよいものが無ければ新しい方を保存しない。
+///
+/// 入れ替えで消えた証明書は「知らない相手」に戻り、次に来ても断られる。大量に送られると、
+/// 確認を待つ証明書も押し出されうる。そのときは証明書のファイルを受け取って
+/// [`Self::add_trusted`] で取り込む。
+///
+/// # 並行する操作
+///
+/// 同じ `pki_dir` の操作は、プロセスの中で 1 つずつ行う（値を分けて作っても同じ）。
+/// 複数のプロセスで 1 つの `pki_dir` を共有しない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustList {
     dir: PathBuf,
@@ -66,16 +94,20 @@ impl TrustList {
     /// 両方の一覧の証明書。信頼するものを先に、それぞれ Subject の順に並べる。
     /// 両方にある証明書は拒否として 1 回だけ載せる。証明書として読めないファイルは飛ばす。
     pub fn certificates(&self) -> io::Result<Vec<TrustedCertificate>> {
-        self.migrate()?;
-        let rejected = self.read_dir(TrustState::Rejected)?;
-        let mut trusted: Vec<_> = self
-            .read_dir(TrustState::Trusted)?
-            .into_iter()
-            .filter(|(name, _)| !rejected.iter().any(|(other, _)| other == name))
-            .collect();
+        let listed = self.locked_if_exists(|_| {
+            self.migrate_locked()?;
+            Ok([
+                (TrustState::Trusted, self.read_dir(TrustState::Trusted)?),
+                (TrustState::Rejected, self.read_dir(TrustState::Rejected)?),
+            ])
+        })?;
+        let Some([(_, mut trusted), (_, rejected)]) = listed else {
+            return Ok(Vec::new());
+        };
+        trusted.retain(|(name, _)| !rejected.iter().any(|(other, _)| other == name));
         let mut all = Vec::new();
         for (state, listed) in [
-            (TrustState::Trusted, std::mem::take(&mut trusted)),
+            (TrustState::Trusted, trusted),
             (TrustState::Rejected, rejected),
         ] {
             let mut listed: Vec<_> = listed
@@ -95,63 +127,93 @@ impl TrustList {
     /// どちらにも無ければ `NotFound`。信頼の側へ書いてから拒否の側を消すので、
     /// 途中で止まれば拒否のまま残る。
     pub fn trust(&self, thumbprint: &str) -> io::Result<CertificateInfo> {
-        let (cert, _) = self.locate(thumbprint)?;
-        self.place(&cert, TrustState::Trusted)?;
-        self.discard(&cert, TrustState::Rejected)?;
-        Ok(info::summarize(&cert))
+        self.with_listed(thumbprint, |cert| {
+            self.place(cert, TrustState::Trusted)?;
+            self.discard(cert, TrustState::Rejected)?;
+            Ok(info::summarize(cert))
+        })
     }
 
     /// 信頼の一覧にある証明書を、拒否の一覧へ移す。既に拒否していれば何もしない。
     /// どちらにも無ければ `NotFound`。拒否の側へ書いてから信頼の側を消す。
+    ///
+    /// 管理者の操作なので、大きさ・頻度・枚数では断らない。拒否の一覧が 100 枚を超えたら、
+    /// 自動の保存と同じ順で古いものを消す。`thumbprint` の証明書自身と、`trusted/` にも
+    /// あるものは消さず、減らせなければ超えたままにする（失敗にはしない）。後から来た
+    /// 知らない証明書に押し出されうるので、断った記録を残したいなら利用する側で持つ。
     pub fn reject(&self, thumbprint: &str) -> io::Result<CertificateInfo> {
-        let (cert, _) = self.locate(thumbprint)?;
-        self.place(&cert, TrustState::Rejected)?;
-        self.discard(&cert, TrustState::Trusted)?;
-        Ok(info::summarize(&cert))
+        self.with_listed(thumbprint, |cert| {
+            self.place(cert, TrustState::Rejected)?;
+            self.discard(cert, TrustState::Trusted)?;
+            self.reduce_rejected(&file_name(cert));
+            Ok(info::summarize(cert))
+        })
     }
 
-    /// 両方の一覧から消す。次にその相手が来たら、初めての証明書として拒否の一覧に置かれる。
-    /// どちらにも無ければ `NotFound`。信頼の側を先に消す。
+    /// 両方の一覧から消す。次にその相手が来たら、初めての証明書として拒否の一覧に置かれる
+    /// （上限の範囲で）。どちらにも無ければ `NotFound`。信頼の側を先に消す。
     pub fn remove(&self, thumbprint: &str) -> io::Result<()> {
-        let (cert, _) = self.locate(thumbprint)?;
-        self.discard(&cert, TrustState::Trusted)?;
-        self.discard(&cert, TrustState::Rejected)
+        self.with_listed(thumbprint, |cert| {
+            self.discard(cert, TrustState::Trusted)?;
+            self.discard(cert, TrustState::Rejected)
+        })
     }
 
     /// DER の証明書を信頼の一覧へ置く（相手の証明書を前もって受け取ったとき）。
     /// 拒否の一覧に同じ証明書があれば消す。証明書として読めなければ `InvalidData`。
+    /// 管理者の操作なので、大きさ・頻度・枚数では断らない。
     pub fn add_trusted(&self, der: &[u8]) -> io::Result<CertificateInfo> {
         let cert = X509::from_der(der).map_err(|_| info::invalid_certificate())?;
-        self.migrate()?;
-        self.place(&cert, TrustState::Trusted)?;
-        self.discard(&cert, TrustState::Rejected)?;
-        Ok(info::summarize(&cert))
+        self.locked(|_| {
+            self.migrate_locked()?;
+            self.place(&cert, TrustState::Trusted)?;
+            self.discard(&cert, TrustState::Rejected)?;
+            Ok(info::summarize(&cert))
+        })
     }
 
     /// DER の証明書が、どちらの一覧にも無ければ拒否の一覧へ置く（保留にする）。
-    /// 返すのは要約と、置いた後の状態（既に一覧にあれば、その状態のまま変えない）。
-    /// 証明書として読めなければ `InvalidData`。
-    pub fn add_pending(&self, der: &[u8]) -> io::Result<(CertificateInfo, TrustState)> {
+    /// 返すのは要約と、この呼び出しの後の一覧での状態（既に一覧にあれば、その状態の
+    /// まま変えない）。証明書として読めなければ `InvalidData`。
+    ///
+    /// **状態が `None` なら、上限（[`TrustList`] の「拒否の一覧の上限」）のために保存して
+    /// いない。** 信頼していないことは `Rejected` と同じなので、断る。頻度のために保存しな
+    /// かった証明書は、間を空けて呼べば（次の接続で）保存される。
+    pub fn add_pending(&self, der: &[u8]) -> io::Result<(CertificateInfo, Option<TrustState>)> {
         let cert = X509::from_der(der).map_err(|_| info::invalid_certificate())?;
-        let summary = info::summarize(&cert);
-        if let Some(state) = self.state_of(&summary.thumbprint)? {
-            return Ok((summary, state));
-        }
-        self.place(&cert, TrustState::Rejected)?;
-        Ok((summary, TrustState::Rejected))
+        let outcome = self.locked(|state| self.pend(state, &cert, Instant::now()))?;
+        let state = match outcome {
+            Pended::Listed(state) => Some(state),
+            Pended::Stored => Some(TrustState::Rejected),
+            Pended::NotStored(reason) => {
+                limit::notice(reason, &self.dir, None);
+                None
+            }
+        };
+        Ok((info::summarize(&cert), state))
+    }
+
+    /// サーバーの接続の処理の中から、知らない証明書を拒否の一覧へ置く口。
+    /// `pki_dir` が無ければ `NotFound`（[`crate::prepare_own_certificate`] の後に作る）。
+    pub fn pending_recorder(&self) -> io::Result<PendingRecorder> {
+        let state = limit::state_of_dir(&self.dir)?.ok_or_else(|| self.no_dir())?;
+        Ok(PendingRecorder {
+            list: self.clone(),
+            state,
+        })
     }
 
     /// 拇印の証明書がどちらの一覧にあるか。両方にあれば拒否を返す（async-opcua の
     /// 接続時の判定と同じ）。どちらにも無ければ `None`。
     pub fn state_of(&self, thumbprint: &str) -> io::Result<Option<TrustState>> {
-        self.migrate()?;
         let name = file_name_for_thumbprint(thumbprint)?;
-        for state in [TrustState::Rejected, TrustState::Trusted] {
-            if self.read_named(state, &name)?.is_some() {
-                return Ok(Some(state));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .locked_if_exists(|_| {
+                self.migrate_locked()?;
+                self.find(&name)
+            })?
+            .flatten()
+            .map(|(_, state)| state))
     }
 
     /// 旧い async-opcua が書いた名前の証明書のファイルを、正規の名前（`<小文字の拇印>.der`）へ移す。
@@ -170,6 +232,174 @@ impl TrustList {
     /// 確かめてから移し元を消す。移し先に正しい証明書が既にあれば、移し元を消すだけに
     /// する。途中で失敗したら移し元は残る。移した数を返す。一覧のほかの操作も先にこれを呼ぶ。
     pub fn migrate(&self) -> io::Result<usize> {
+        Ok(self
+            .locked_if_exists(|_| self.migrate_locked())?
+            .unwrap_or(0))
+    }
+
+    /// 起動・接続の用意のときの片付け。旧い名前を移し（失敗は `Err`）、前の版で溜まった
+    /// 拒否の一覧を上限まで減らす（減らせなくても失敗にしない）。
+    pub(crate) fn tidy(&self) -> io::Result<()> {
+        self.locked(|_| {
+            self.migrate_locked()?;
+            self.reduce_rejected("");
+            Ok(())
+        })
+    }
+
+    /// 一覧のロックを取って `f` を行う。ディレクトリが無ければ作る。
+    /// `f` の中でロックを取る操作（公開の操作）を呼ばない。
+    fn locked<T>(&self, f: impl FnOnce(&mut DirState) -> io::Result<T>) -> io::Result<T> {
+        ensure_dirs(&self.dir)?;
+        self.locked_if_exists(f)?.ok_or_else(|| self.no_dir())
+    }
+
+    /// [`Self::locked`] と同じ。ディレクトリが無ければ、作らず何もせずに `None`。
+    fn locked_if_exists<T>(
+        &self,
+        f: impl FnOnce(&mut DirState) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let Some(state) = limit::state_of_dir(&self.dir)? else {
+            return Ok(None);
+        };
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut state).map(Some)
+    }
+
+    fn no_dir(&self) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("証明書の置き場がありません: {}", self.dir.display()),
+        )
+    }
+
+    /// どちらかの一覧にある証明書に `f` を行う。どちらにも無ければ `NotFound`。
+    fn with_listed<T>(
+        &self,
+        thumbprint: &str,
+        f: impl FnOnce(&X509) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let name = file_name_for_thumbprint(thumbprint)?;
+        self.locked_if_exists(|_| {
+            self.migrate_locked()?;
+            let (cert, _) = self.find(&name)?.ok_or_else(|| not_found(thumbprint))?;
+            f(&cert)
+        })?
+        .ok_or_else(|| not_found(thumbprint))
+    }
+
+    /// 知らない証明書を、上限の範囲で拒否の一覧へ置く。ロックの中で一覧の状態を
+    /// 見直すので、呼び出し側が「知らない」と判断した後に管理者が信頼していても、
+    /// 拒否に変えない。頻度の枠は、新しい保存を試みるとき（と、一覧を読めないとき）だけ使う。
+    fn pend(&self, state: &mut DirState, cert: &X509, now: Instant) -> io::Result<Pended> {
+        let name = file_name(cert);
+        let listed = self
+            .migrate_locked()
+            .and_then(|_| self.find(&name))
+            .inspect_err(|_| state.use_slot(now))?;
+        if let Some((_, listed)) = listed {
+            return Ok(Pended::Listed(listed));
+        }
+        let der = der_of(cert)?;
+        if der.len() > limit::MAX_CERTIFICATE_BYTES {
+            return Ok(Pended::NotStored(NotStored::TooLarge));
+        }
+        if !state.may_store(now) {
+            return Ok(Pended::NotStored(NotStored::TooFrequent));
+        }
+        state.use_slot(now);
+
+        ensure_dirs(&self.dir)?;
+        let path = self.dir.join(REJECTED_DIR).join(&name);
+        // 中身が壊れた同じ名前のファイルを置き直すなら、数は増えない。
+        let room = if path.try_exists()? {
+            limit::MAX_REJECTED
+        } else {
+            limit::MAX_REJECTED - 1
+        };
+        // 新しい方を一時ファイルに書き終えてから古い方を消す。空き容量が無いなどで
+        // 書けないときに、確認を待つ証明書だけが減らないようにする。
+        let mut full = false;
+        let written = write_verified_after(&path, &der, || {
+            full = self.evict(&name, room, limit::MAX_EVICTIONS_PER_STORE)? > room;
+            if full {
+                return Err(io::Error::other("拒否の一覧がいっぱいです"));
+            }
+            Ok(())
+        });
+        if full {
+            return Ok(Pended::NotStored(NotStored::Full));
+        }
+        written.map(|()| Pended::Stored)
+    }
+
+    /// 拒否の一覧を上限まで減らす。減らせなくても、相手を断ることは変わらないので警告だけにする。
+    fn reduce_rejected(&self, keep: &str) {
+        match self.evict(keep, limit::MAX_REJECTED, usize::MAX) {
+            Ok(left) if left <= limit::MAX_REJECTED => {}
+            Ok(left) => tracing::warn!(
+                path = %self.dir.display(),
+                left,
+                "拒否の一覧を上限まで減らせませんでした。信頼の一覧にもある証明書は消しません"
+            ),
+            Err(error) => tracing::warn!(
+                path = %self.dir.display(),
+                %error,
+                "拒否の一覧を減らせませんでした"
+            ),
+        }
+    }
+
+    /// `rejected/` の正規の名前のファイルが `room` 枚以下になるまで、古いものから消す。
+    /// 消してみるのは `at_most` 枚まで。残った数を返す。
+    ///
+    /// `keep` と、`trusted/` に同じ名前があるもの（拒否の側だけ消すと信頼に変わる）は
+    /// 消さない。`trusted/` を読めなければ、何も消さずに `Err`。
+    fn evict(&self, keep: &str, room: usize, at_most: usize) -> io::Result<usize> {
+        let mut rejected = Vec::new();
+        for (path, name) in list_files(&self.dir.join(REJECTED_DIR))? {
+            if !is_canonical_name(&name) {
+                continue;
+            }
+            match std::fs::metadata(&path).and_then(|metadata| metadata.modified()) {
+                Ok(modified) => rejected.push((modified, name, path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut left = rejected.len();
+        if left <= room {
+            return Ok(left);
+        }
+        let mut trusted = HashSet::new();
+        for entry in std::fs::read_dir(self.dir.join(TRUSTED_DIR))? {
+            // リンクなども含め、名前だけで比べる（多めに残す側に倒す）。
+            trusted.insert(entry?.file_name().to_string_lossy().to_ascii_lowercase());
+        }
+        rejected.retain(|(_, name, _)| name != keep && !trusted.contains(name));
+        rejected.sort();
+        let mut removed = 0_usize;
+        for (_, _, path) in rejected.iter().take(at_most) {
+            if left <= room {
+                break;
+            }
+            // 接続の処理を待たせないよう、試し直さずに次へ進む。
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::debug!(path = %path.display(), %error, "拒否の一覧から消せません");
+                    continue;
+                }
+            }
+            left -= 1;
+            removed += 1;
+        }
+        tracing::debug!(path = %self.dir.display(), removed, left, "拒否の一覧の古い証明書を消しました");
+        Ok(left)
+    }
+
+    fn migrate_locked(&self) -> io::Result<usize> {
         let mut moved = 0;
         for state in [TrustState::Trusted, TrustState::Rejected] {
             let dir = self.dir.join(dir_name(state));
@@ -206,16 +436,14 @@ impl TrustList {
         Ok(moved)
     }
 
-    /// 拇印の証明書を、拒否・信頼の順に探す。
-    fn locate(&self, thumbprint: &str) -> io::Result<(X509, TrustState)> {
-        self.migrate()?;
-        let name = file_name_for_thumbprint(thumbprint)?;
+    /// 正規の名前の証明書を、拒否・信頼の順に探す。
+    fn find(&self, name: &str) -> io::Result<Option<(X509, TrustState)>> {
         for state in [TrustState::Rejected, TrustState::Trusted] {
-            if let Some(cert) = self.read_named(state, &name)? {
-                return Ok((cert, state));
+            if let Some(cert) = self.read_named(state, name)? {
+                return Ok(Some((cert, state)));
             }
         }
-        Err(not_found(thumbprint))
+        Ok(None)
     }
 
     fn place(&self, cert: &X509, state: TrustState) -> io::Result<()> {
@@ -254,6 +482,57 @@ impl TrustList {
             }
         }
         Ok(certs)
+    }
+}
+
+/// [`TrustList::pend`] の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pended {
+    /// 前から一覧にある。
+    Listed(TrustState),
+    /// 拒否の一覧に置いた。
+    Stored,
+    NotStored(NotStored),
+}
+
+/// サーバーの接続の処理の中から、知らないクライアントの証明書を拒否の一覧へ置く口
+/// （[`TrustList::pending_recorder`]）。上限は [`TrustList`] の「拒否の一覧の上限」。
+///
+/// 相手が大量に送っても接続の処理を詰まらせないよう、大きさと頻度はディスクに触る前に
+/// 確かめ、一覧をほかの操作が使っていれば待たずにあきらめる。
+#[derive(Debug, Clone)]
+pub struct PendingRecorder {
+    list: TrustList,
+    state: Arc<Mutex<DirState>>,
+}
+
+impl PendingRecorder {
+    /// `der` がどちらの一覧にも無ければ、拒否の一覧へ置く。保存しなかったとき（上限、
+    /// ほかの操作の途中、読み書きの失敗）は、間引いた警告を出すだけで何も返さない。
+    /// 相手を断るのは呼び出し側で、保存したかどうかによらない。
+    pub fn record(&self, der: &[u8]) {
+        let (reason, error) = match self.try_record(der, Instant::now()) {
+            Ok(Pended::Listed(_) | Pended::Stored) => return,
+            Ok(Pended::NotStored(reason)) => (reason, None),
+            Err(error) => (NotStored::Failed, Some(error)),
+        };
+        limit::notice(reason, &self.list.dir, error.as_ref());
+    }
+
+    fn try_record(&self, der: &[u8], now: Instant) -> io::Result<Pended> {
+        if der.len() > limit::MAX_CERTIFICATE_BYTES {
+            return Ok(Pended::NotStored(NotStored::TooLarge));
+        }
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(Pended::NotStored(NotStored::Busy)),
+        };
+        if !state.may_store(now) {
+            return Ok(Pended::NotStored(NotStored::TooFrequent));
+        }
+        let cert = X509::from_der(der).map_err(|_| info::invalid_certificate())?;
+        self.list.pend(&mut state, &cert, now)
     }
 }
 
@@ -296,6 +575,16 @@ fn legacy_file_name(cert: &X509) -> Option<String> {
 /// 変更に失敗しても、`path` が既に正しい中身なら（ほかの操作が先に置いた）成功とする。
 /// 失敗したときは自分の一時ファイルだけを消す。
 pub(crate) fn write_verified(path: &Path, der: &[u8]) -> io::Result<()> {
+    write_verified_after(path, der, || Ok(()))
+}
+
+/// [`write_verified`] と同じ。一時ファイルに書き終えてから名前を変えるまでの間に
+/// `before_commit` を行い、それが失敗したら置かない。既に同じ中身なら呼ばない。
+fn write_verified_after(
+    path: &Path,
+    der: &[u8],
+    before_commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     if holds(path, der)? {
         return Ok(());
     }
@@ -306,7 +595,10 @@ pub(crate) fn write_verified(path: &Path, der: &[u8]) -> io::Result<()> {
         file.write_all(der).and_then(|()| file.sync_all())
     };
     drop(file);
-    if let Err(error) = written.and_then(|()| retry_shared(|| std::fs::rename(&temporary, path))) {
+    if let Err(error) = written
+        .and_then(|()| before_commit())
+        .and_then(|()| retry_shared(|| std::fs::rename(&temporary, path)))
+    {
         let _ = std::fs::remove_file(&temporary);
         return if holds(path, der)? {
             Ok(())
@@ -570,7 +862,7 @@ mod tests {
         assert_eq!(list.state_of(&summary.thumbprint).expect("状態"), None);
         assert_eq!(
             list.add_pending(&der).expect("保留").1,
-            TrustState::Rejected
+            Some(TrustState::Rejected)
         );
     }
 
@@ -918,13 +1210,403 @@ mod tests {
         assert_eq!(list.state_of(&summary.thumbprint).expect("無い"), None);
         assert_eq!(
             list.add_pending(&der).expect("保留にする"),
-            (summary.clone(), TrustState::Rejected)
+            (summary.clone(), Some(TrustState::Rejected))
         );
         list.trust(&summary.thumbprint).expect("信頼する");
         assert_eq!(
             list.add_pending(&der).expect("信頼済みは変えない"),
-            (summary.clone(), TrustState::Trusted)
+            (summary.clone(), Some(TrustState::Trusted))
         );
         assert_eq!(list.certificates().expect("一覧").len(), 1);
+    }
+
+    /// 鍵を使い回して作った、別々の証明書の DER。
+    fn peers(count: usize) -> Vec<Vec<u8>> {
+        use opcua::crypto::{PrivateKey, X509Data};
+
+        let key = PrivateKey::new(2048).expect("鍵を作る");
+        (0..count)
+            .map(|index| {
+                let mut data = X509Data::sample_cert();
+                data.common_name = format!("peer-{index}");
+                X509::from_pkey(&key, &data)
+                    .expect("証明書を作る")
+                    .to_der()
+                    .expect("DER")
+            })
+            .collect()
+    }
+
+    fn opened(root: &Path) -> TrustList {
+        let list = TrustList::new(root.join("own"));
+        ensure_dirs(list.pki_dir()).expect("一覧を作る");
+        list
+    }
+
+    fn state(list: &TrustList, der: &[u8]) -> Option<TrustState> {
+        list.state_of(&info::thumbprint(&X509::from_der(der).expect("DER")))
+            .expect("状態")
+    }
+
+    /// 数えられるだけの、正規の名前のファイルの名前。
+    fn filler(index: usize) -> String {
+        format!("{index:040x}.der")
+    }
+
+    /// `rejected/` に、更新時刻が `index` の順の、正規の名前のファイルを置く。
+    fn fill(list: &TrustList, indexes: std::ops::Range<usize>) {
+        for index in indexes {
+            let path = list.pki_dir().join(REJECTED_DIR).join(filler(index));
+            std::fs::write(&path, b"filler").expect("置く");
+            set_age(&path, index);
+        }
+    }
+
+    fn set_age(path: &Path, index: usize) {
+        let time = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000 + u64::try_from(index).expect("範囲"));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(time))
+            .expect("更新時刻");
+    }
+
+    fn rejected_names(list: &TrustList) -> std::collections::BTreeSet<String> {
+        list_files(&list.pki_dir().join(REJECTED_DIR))
+            .expect("読む")
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    fn after(start: Instant, seconds: f64) -> Instant {
+        start + std::time::Duration::from_secs_f64(seconds)
+    }
+
+    #[test]
+    fn a_full_list_replaces_the_oldest_and_never_exceeds_the_limit() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let ders = peers(3);
+        // 名前の順と古さの順を変えておく。
+        fill(&list, 0..99);
+        set_age(
+            &list.pki_dir().join(REJECTED_DIR).join(filler(50)),
+            0, // 0 番と同じ時刻なので、名前の順で後
+        );
+        let notes = list.pki_dir().join(REJECTED_DIR).join("notes.txt");
+        std::fs::write(&notes, b"keep").expect("数えないファイル");
+        set_age(&notes, 0);
+        let recorder = list.pending_recorder().expect("口");
+        let start = Instant::now();
+        for (second, der) in ders.iter().enumerate() {
+            let now = after(start, second as f64);
+            assert_eq!(recorder.try_record(der, now).expect("置く"), Pended::Stored);
+            assert_eq!(state(&list, der), Some(TrustState::Rejected));
+            assert_eq!(rejected_names(&list).len(), 101, "100 枚と notes.txt");
+        }
+        let names = rejected_names(&list);
+        for (index, left) in [(0, false), (50, false), (1, true), (2, true), (98, true)] {
+            assert_eq!(names.contains(&filler(index)), left, "{index}");
+        }
+        assert_eq!(std::fs::read(&notes).expect("触らない"), b"keep");
+    }
+
+    #[test]
+    fn copies_of_trusted_certificates_are_never_evicted() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let ders = peers(2);
+        fill(&list, 0..100);
+        for index in 0..100 {
+            std::fs::write(
+                list.pki_dir().join(TRUSTED_DIR).join(filler(index)),
+                b"filler",
+            )
+            .expect("信頼の側にも置く");
+        }
+        let before = rejected_names(&list);
+        let recorder = list.pending_recorder().expect("口");
+        let start = Instant::now();
+        assert_eq!(
+            recorder.try_record(&ders[0], start).expect("置かない"),
+            Pended::NotStored(NotStored::Full)
+        );
+        assert_eq!(rejected_names(&list), before, "消さず、書きかけも残さない");
+        list.tidy().expect("起動時の片付け");
+        assert_eq!(rejected_names(&list), before);
+
+        // 一番新しくても、信頼の側に無いものだけを入れ替える。
+        std::fs::remove_file(list.pki_dir().join(TRUSTED_DIR).join(filler(99))).expect("外す");
+        assert_eq!(
+            recorder
+                .try_record(&ders[1], after(start, 1.0))
+                .expect("置く"),
+            Pended::Stored
+        );
+        let names = rejected_names(&list);
+        assert_eq!(names.len(), 100);
+        assert!(!names.contains(&filler(99)));
+        assert!(names.contains(&filler(0)));
+    }
+
+    /// 信頼の一覧を確かめられなければ、何も消さず、新しい方も置かない。
+    #[test]
+    fn nothing_is_evicted_when_the_trusted_list_cannot_be_read() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        fill(&list, 0..101);
+        let before = rejected_names(&list);
+        let trusted = list.pki_dir().join(TRUSTED_DIR);
+        std::fs::remove_dir(&trusted).expect("消す");
+        list.evict("", 100, usize::MAX).expect_err("読めない");
+        std::fs::write(&trusted, b"not a directory").expect("ファイルに替える");
+        list.evict("", 100, usize::MAX).expect_err("読めない");
+        list.reduce_rejected("");
+        list.pending_recorder().expect("口").record(&peers(1)[0]);
+        assert_eq!(rejected_names(&list), before);
+    }
+
+    #[test]
+    fn oversized_certificates_are_not_stored_and_use_no_slot() {
+        use opcua::crypto::X509Data;
+
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let mut data = X509Data::sample_cert();
+        for index in 0..400 {
+            data.alt_host_names
+                .add_dns(format!("{index}-{}.example", "x".repeat(50)));
+        }
+        let (big, _) = X509::cert_and_pkey(&data).expect("大きい証明書");
+        let big = big.to_der().expect("DER");
+        assert!(big.len() > limit::MAX_CERTIFICATE_BYTES);
+        let small = peers(1).remove(0);
+
+        let recorder = list.pending_recorder().expect("口");
+        let start = Instant::now();
+        assert_eq!(
+            recorder.try_record(&big, start).expect("置かない"),
+            Pended::NotStored(NotStored::TooLarge)
+        );
+        assert_eq!(list.add_pending(&big).expect("置かない").1, None);
+        assert!(rejected_names(&list).is_empty());
+        assert_eq!(
+            recorder
+                .try_record(&small, start)
+                .expect("枠は減っていない"),
+            Pended::Stored
+        );
+
+        // 管理者の操作は大きさで断らない。信頼した後の保留の判定も変わらない。
+        let trusted = list.add_trusted(&big).expect("信頼する");
+        assert_eq!(
+            list.add_pending(&big).expect("一覧にある").1,
+            Some(TrustState::Trusted)
+        );
+        list.reject(&trusted.thumbprint).expect("拒否する");
+        assert_eq!(state(&list, &big), Some(TrustState::Rejected));
+    }
+
+    #[test]
+    fn one_new_certificate_is_stored_per_second() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let ders = peers(3);
+        let recorder = list.pending_recorder().expect("口");
+        let start = Instant::now();
+        // 既にあるものは枠を使わない。
+        list.add_trusted(&ders[2]).expect("信頼する");
+        assert_eq!(
+            recorder.try_record(&ders[2], start).expect("既にある"),
+            Pended::Listed(TrustState::Trusted)
+        );
+        assert_eq!(
+            recorder.try_record(&ders[0], start).expect("置く"),
+            Pended::Stored
+        );
+        assert_eq!(
+            recorder
+                .try_record(&ders[1], after(start, 0.999))
+                .expect("早い"),
+            Pended::NotStored(NotStored::TooFrequent)
+        );
+        assert_eq!(state(&list, &ders[1]), None);
+        // 同じディレクトリなら、値を分けて作っても枠は 1 つ。既にあるものには答える。
+        let same = TrustList::new(list.pki_dir().join("..").join("own"));
+        let pend = |der: &[u8], now| {
+            let cert = X509::from_der(der).expect("DER");
+            same.locked(|state| same.pend(state, &cert, now))
+                .expect("保留")
+        };
+        assert_eq!(
+            pend(&ders[1], after(start, 0.999)),
+            Pended::NotStored(NotStored::TooFrequent)
+        );
+        assert_eq!(
+            pend(&ders[0], after(start, 0.999)),
+            Pended::Listed(TrustState::Rejected)
+        );
+        assert_eq!(pend(&ders[1], after(start, 1.0)), Pended::Stored);
+        // 別のディレクトリの枠は別。
+        let other = TrustList::new(root.path().join("other"));
+        assert_eq!(
+            other.add_pending(&ders[2]).expect("保留").1,
+            Some(TrustState::Rejected)
+        );
+    }
+
+    /// 接続の処理が「知らない」と判断してから保存するまでに管理者が信頼したら、
+    /// 拒否の側に書かない（書くと、両方にあって拒否になる）。
+    #[test]
+    fn a_certificate_trusted_in_the_meantime_is_not_written_to_rejected() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let der = peers(1).remove(0);
+        let recorder = list.pending_recorder().expect("口");
+        list.add_trusted(&der).expect("先に信頼した");
+        recorder.record(&der);
+        assert_eq!(state(&list, &der), Some(TrustState::Trusted));
+        assert!(rejected_names(&list).is_empty());
+    }
+
+    /// 一覧をほかの操作が使っていたら、待たずにあきらめる。
+    #[test]
+    fn the_recorder_does_not_wait_for_other_operations() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let der = peers(1).remove(0);
+        let recorder = list.pending_recorder().expect("口");
+        let start = Instant::now();
+        list.locked(|_| {
+            assert_eq!(
+                recorder.try_record(&der, start)?,
+                Pended::NotStored(NotStored::Busy)
+            );
+            Ok(())
+        })
+        .expect("操作の途中");
+        assert_eq!(
+            recorder.try_record(&der, start).expect("後"),
+            Pended::Stored
+        );
+    }
+
+    /// 接続の処理からの保存と、管理者の信頼が別のスレッドで重なっても、信頼が残る。
+    #[test]
+    fn concurrent_recording_never_turns_trust_into_rejection() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let der = peers(1).remove(0);
+        let cert = X509::from_der(&der).expect("DER");
+        let thumbprint = info::thumbprint(&cert);
+        let start = Instant::now();
+        for round in 0..100_u32 {
+            let barrier = std::sync::Barrier::new(3);
+            let now = after(start, f64::from(round) * 10.0);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    list.locked(|state| list.pend(state, &cert, now))
+                        .expect("保留");
+                });
+                scope.spawn(|| {
+                    let recorder = list.pending_recorder().expect("口");
+                    barrier.wait();
+                    recorder.try_record(&der, now).expect("保留");
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    list.add_trusted(&der).expect("信頼する");
+                });
+            });
+            assert_eq!(
+                list.state_of(&thumbprint).expect("状態"),
+                Some(TrustState::Trusted),
+                "{round} 回目"
+            );
+            list.remove(&thumbprint).expect("次の回のために消す");
+        }
+    }
+
+    /// 前の版で溜まった分は、鍵の用意（サーバーの起動、クライアントの接続）で減らす。
+    #[test]
+    fn preparation_reduces_an_accumulated_list() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        fill(&list, 0..250);
+        std::fs::write(list.pki_dir().join(TRUSTED_DIR).join(filler(3)), b"filler")
+            .expect("信頼の側にもある");
+        let others = ["backup.der", ".banto-safe-root", "ABC.der"];
+        for name in others {
+            let path = list.pki_dir().join(REJECTED_DIR).join(name);
+            std::fs::write(&path, b"keep").expect("置く");
+            set_age(&path, 0);
+        }
+        // 接続の処理の中では、1 回に少しずつしか消さず、減りきるまで置かない。
+        let recorder = list.pending_recorder().expect("口");
+        assert_eq!(
+            recorder
+                .try_record(&peers(1)[0], Instant::now())
+                .expect("置かない"),
+            Pended::NotStored(NotStored::Full)
+        );
+        assert_eq!(
+            rejected_names(&list).len(),
+            250 - limit::MAX_EVICTIONS_PER_STORE + others.len()
+        );
+
+        prepare_own_certificate(
+            list.pki_dir(),
+            &ApplicationIdentity::new("own", "urn:banto:test:own"),
+        )
+        .expect("用意する");
+        let expected: std::collections::BTreeSet<_> = (151..250)
+            .chain([3])
+            .map(filler)
+            .chain(others.map(str::to_owned))
+            .collect();
+        assert_eq!(rejected_names(&list), expected);
+    }
+
+    #[test]
+    fn rejecting_replaces_old_entries_but_keeps_its_target() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = opened(root.path());
+        let der = peers(1).remove(0);
+        fill(&list, 0..100);
+        let summary = list.add_trusted(&der).expect("信頼する");
+        list.reject(&summary.thumbprint).expect("拒否する");
+        assert_eq!(state(&list, &der), Some(TrustState::Rejected));
+        let names = rejected_names(&list);
+        assert_eq!(names.len(), 100);
+        assert!(!names.contains(&filler(0)) && names.contains(&filler(1)));
+
+        // 対象が一番古くても、対象自身は消さない。
+        let cert = X509::from_der(&der).expect("DER");
+        set_age(&stored(&list, &cert, TrustState::Rejected), 0);
+        fill(&list, 200..201);
+        list.reject(&summary.thumbprint).expect("もう一度");
+        assert_eq!(state(&list, &der), Some(TrustState::Rejected));
+        assert_eq!(rejected_names(&list).len(), 100);
+    }
+
+    /// 読むだけの操作は、無いディレクトリを作らない。
+    #[test]
+    fn reading_a_missing_directory_does_not_create_it() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let list = TrustList::new(root.path().join("missing"));
+        assert_eq!(list.certificates().expect("空"), []);
+        assert_eq!(list.migrate().expect("空"), 0);
+        assert_eq!(
+            list.trust(&"a".repeat(40)).expect_err("無い").kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            list.pending_recorder().expect_err("無い").kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!list.pki_dir().exists());
     }
 }

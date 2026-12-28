@@ -53,6 +53,8 @@ pub enum Error {
     /// サーバーの証明書を信頼していない（初めて会ったときを含む）。証明書は
     /// 拒否の一覧に置いてある。利用する側が拇印を確かめて
     /// [`crate::TrustList::trust`] で信頼に移せば、次の接続から通る（ADR-0009）。
+    /// 拒否の一覧の上限（[`crate::TrustList`]）のために置いていないこともある。頻度の
+    /// ためなら次の接続で置かれ、そうでなければ [`crate::TrustList::add_trusted`] で取り込む。
     #[error("サーバーの証明書を信頼していません（拇印 {}、{}）", certificate.thumbprint, certificate.subject)]
     ServerCertificateUntrusted {
         /// サーバーの証明書。
