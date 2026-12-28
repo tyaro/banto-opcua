@@ -24,16 +24,20 @@ pub use error::{CertificateProblem, Error};
 pub use metadata::NodeMetadata;
 pub use security::EndpointInfo;
 
-/// サーバーの証明書の信頼の一覧（ADR-0009）。サーバーのクレートと同じ型。
-pub use banto_opcua_pki::{TrustList, TrustState, TrustedCertificate};
+/// 自分の証明書の作り直しと、サーバーの証明書の信頼の一覧（ADR-0009）。サーバーの
+/// クレートと同じもの。
+pub use banto_opcua_pki::{
+    ApplicationIdentity, TrustList, TrustState, TrustedCertificate, regenerate_own_certificate,
+};
 pub use write::{WriteFailure, WriteOutcome};
 
 /// 読み取り結果を解釈するときの共有語彙。
 pub mod model {
     #[doc(inline)]
     pub use banto_opcua_core::{
-        CertificateInfo, EngineeringUnits, EuRange, MessageSecurityMode, NamespaceRef, NodeAddress,
-        NodeAddressError, NodeId, Password, Quality, ScalarType, ScalarValue, SecurityPolicy,
-        StatusCode, TagMetadata, TwoStateLabels, UserTokenType,
+        CertificateInfo, CertificateSha256, CertificateSha256Error, EngineeringUnits, EuRange,
+        MessageSecurityMode, NamespaceRef, NodeAddress, NodeAddressError, NodeId, Password,
+        Quality, ScalarType, ScalarValue, SecurityPolicy, StatusCode, TagMetadata, TwoStateLabels,
+        UserTokenType,
     };
 }

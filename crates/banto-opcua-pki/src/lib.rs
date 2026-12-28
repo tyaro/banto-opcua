@@ -18,11 +18,14 @@ mod info;
 mod own;
 mod trust;
 
-pub use own::{ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, prepare_own_certificate};
+pub use own::{
+    ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, prepare_own_certificate,
+    regenerate_own_certificate,
+};
 pub use trust::{TrustList, TrustState, TrustedCertificate};
 
 #[doc(inline)]
-pub use banto_opcua_core::CertificateInfo;
+pub use banto_opcua_core::{CertificateInfo, CertificateSha256};
 
 /// DER の証明書を読み、画面に出す要約にする。読めなければ `InvalidData`。
 pub fn certificate_info(der: &[u8]) -> std::io::Result<CertificateInfo> {

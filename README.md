@@ -54,7 +54,11 @@ EURange・TrueState・FalseState）で公開する。型定義は AnalogItemType
 `ServerConfig::with_pki_dir` を指定すると、自己署名の鍵と証明書を初回だけ作り、
 以降の起動で再利用する。未指定なら起動ごとに一時ディレクトリへ作る
 （[ADR-0003](docs/adr/0003-persistent-pki-dir.md)）。ApplicationUri や公開ホストが
-証明書と合わなくなったときと、有効期間（5 年）の外では作り直す。
+証明書と合わなくなったときは作り直す。有効期間（5 年）の外では作り直さず、警告を出して
+そのまま使う（時計が狂っているだけのことがあるため）。作り直しは管理者の操作で
+`regenerate_own_certificate` を呼び、サーバーを起動し直す。クライアントは
+`ClientConfig::with_expected_server_certificate` で、接続ごとに相手の証明書を SHA-256 で
+固定できる（[ADR-0009](docs/adr/0009-phase3-security.md) の 2026-12-28 の追記）。
 
 エンドポイントは既定で Basic256Sha256・Aes128_Sha256_RsaOaep・Aes256_Sha256_RsaPss の
 Sign と SignAndEncrypt の 6 つを開き、SecurityPolicy `None` は

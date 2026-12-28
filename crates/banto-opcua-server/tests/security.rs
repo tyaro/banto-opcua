@@ -148,7 +148,7 @@ async fn certificates_are_trusted_explicitly_on_both_sides() {
     let ClientError::ServerCertificateUntrusted { certificate } = err else {
         panic!("サーバーの証明書を信頼していないことを返す: {err}");
     };
-    assert_eq!(certificate, *server.certificate());
+    assert_eq!(*certificate, *server.certificate());
     let client_list = TrustList::new(&client_pki);
     let listed = client_list.certificates().expect("一覧を読む");
     assert_eq!(listed.len(), 1);

@@ -30,8 +30,8 @@ pub use node::{AccessLevel, Identifier, NodeClass, NodeId, VariableNode};
 pub use quality::{Quality, StatusCode, status_code_for_quality};
 pub use scalar::{NotPublishable, ScalarType, ScalarValue};
 pub use security::{
-    CertificateInfo, MessageSecurityMode, Password, SecurityPolicy, UserNameLogin, UserRejection,
-    UserTokenType,
+    CertificateInfo, CertificateSha256, CertificateSha256Error, MessageSecurityMode, Password,
+    SecurityPolicy, UserNameLogin, UserRejection, UserTokenType,
 };
 pub use time::{
     SampleTimestamps, UNIX_EPOCH_TICKS, opcua_ticks_from_system_time, system_time_from_opcua_ticks,

@@ -248,6 +248,7 @@ version = "0.3.6"
 dependencies = [
  "async-opcua",
  "banto-opcua-core",
+ "sha2",
  "tempfile",
  "tracing",
 ]

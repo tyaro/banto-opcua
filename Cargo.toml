@@ -32,6 +32,8 @@ banto-opcua-pki = { path = "crates/banto-opcua-pki" }
 async-opcua = { git = "https://github.com/tyaro/async-opcua", rev = "a08a53a1ef00b68bcde44625d5b9cd53cc4010d0", default-features = false }
 # クライアントのイベントループのストリームを回す。async-opcua が既に引いている。
 futures-util = { version = "0.3", default-features = false }
+# 証明書の SHA-256。async-opcua が既に引いている。
+sha2 = { version = "0.11", default-features = false }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 # サンプル鍵の置き場。Phase 3 の証明書ディレクトリに置き換えるまでの足場。

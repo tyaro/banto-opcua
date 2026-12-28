@@ -1,6 +1,11 @@
 //! 自分の鍵と自己署名の証明書（ADR-0003、ADR-0009）。
 
-use std::{io, path::Path, time::SystemTime};
+use std::{
+    io,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
+};
 
 use banto_opcua_core::CertificateInfo;
 use opcua::{
@@ -15,7 +20,7 @@ pub const CERTIFICATE_PATH: &str = "own/cert.der";
 /// `pki_dir` からの、自分の秘密鍵の位置。
 pub const PRIVATE_KEY_PATH: &str = "private/private.pem";
 
-/// 自己署名の証明書の有効日数。期限が来ると次の起動で作り直し、拇印が変わる
+/// 自己署名の証明書の有効日数。期限が来たら管理者が作り直し、拇印が変わる
 /// （相手は信頼し直す）。年に 1 回の作業にしないよう 5 年にする（ADR-0009）。
 const CERTIFICATE_DURATION_DAYS: u32 = 5 * 365 + 1;
 
@@ -66,22 +71,80 @@ impl ApplicationIdentity {
 /// - 証明書と秘密鍵の片方だけが残っていたら消す（初回生成の途中で落ちたなど）。
 /// - 両方あれば読み直す。中身を証明書・秘密鍵として解釈できない、秘密鍵が証明書の
 ///   公開鍵と組にならない、ApplicationUri が違う、`identity.hosts` のどれかが
-///   SubjectAltName に無い、有効期間の外、のどれかなら、警告を出して両方を消し、
-///   作り直す（拇印が変わるので、相手は信頼し直す）。
-/// - 無ければ 2048 ビットの RSA 鍵と、有効期間 5 年の証明書を作る。
+///   SubjectAltName に無い、のどれかなら、警告を出して作り直す（拇印が変わるので、
+///   相手は信頼し直す）。
+/// - **有効期間の外（期限切れ、まだ始まっていない）では作り直さず**、警告を出して
+///   そのまま使う。機械の時計が狂っているだけのことがあり、作り直すと時計が直っても
+///   拇印が戻らない（ADR-0009）。相手は期限を理由に断りうるので、利用する側は返り値の
+///   [`CertificateInfo::is_valid_at`] を見て知らせ、管理者の操作で
+///   [`regenerate_own_certificate`] を呼ぶ。
+/// - 無ければ 2048 ビットの RSA 鍵と、有効期間 5 年の証明書を作る。期間は今の時計から
+///   数えるので、時計が大きく狂ったまま初回を迎えた証明書も、管理者が作り直す。
 /// - 旧い名前の信頼の一覧を、拇印だけの名前へ移す（[`crate::TrustList::migrate`]）。
 ///
 /// 存在を確かめられない、ファイルを読めない（権限エラー、一時的な I/O の失敗など）
 /// ときは、何も消さず何も作らずに `Err` を返す。中身が壊れているのと区別し、
 /// 一時的な障害で拇印を変えない。
+/// 同じプロセスの中では、この関数と [`regenerate_own_certificate`] を 1 つずつ行う。
 /// 同じディレクトリを、同時に起動する複数のプロセスで共有しない（生成が競合する）。
 pub fn prepare_own_certificate(
     dir: &Path,
     identity: &ApplicationIdentity,
 ) -> io::Result<CertificateInfo> {
+    prepare_at(dir, identity, SystemTime::now())
+}
+
+/// 自分の鍵と証明書を、管理者の操作で作り直す。新しい証明書の要約を返す。
+///
+/// 拇印が変わるので、相手はすべて信頼し直す。今の組が使えるかは見ない（無ければ作る）。
+/// `identity` は起動や接続のときと同じものを渡す（サーバーは `ServerConfig::application_identity`、
+/// クライアントは設定の ApplicationName と ApplicationUri）。違うと、次の
+/// [`prepare_own_certificate`] がもう一度作り直す。
+///
+/// 新しい組を別の名前で作り終えてから置き換える。作れない、置き換えられないときは
+/// `Err` を返し、元の組を残す。置き換えの途中でプロセスや電源が落ちると新旧の組違いが
+/// 残りうるが、次の [`prepare_own_certificate`] が見つけて作り直すので、組違いのまま
+/// 使うことはない。
+///
+/// **動いているサーバーは、続けて起動し直す。** async-opcua のサーバーは、広告する証明書を
+/// 起動時に読んだまま使い、新しい接続の鍵はその都度このディレクトリから読む。起動し直す
+/// までは、つながっている接続は続くが、暗号化・署名の新しい接続はすべて失敗する。止めてから
+/// 呼ぶのが確実。クライアントは、次の接続（自動再接続を含む）から新しい組を使う。
+pub fn regenerate_own_certificate(
+    dir: &Path,
+    identity: &ApplicationIdentity,
+) -> io::Result<CertificateInfo> {
+    let _guard = lock_own_pair();
+    prepare_dirs(dir)?;
+    let summary = install_new_pair(dir, identity)?;
+    tracing::warn!(
+        path = %dir.join(CERTIFICATE_PATH).display(),
+        thumbprint = %summary.thumbprint,
+        "自分の鍵と証明書を作り直しました。相手は新しい証明書を信頼し直す必要があります"
+    );
+    Ok(summary)
+}
+
+/// 組の確認と置き換えを、プロセスの中で 1 つずつにする。複数の接続が 1 つの `pki_dir` を
+/// 使うとき、置き換えの途中の組違いをほかの接続が見て作り直さないようにする。
+fn lock_own_pair() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn prepare_dirs(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     protect_private_dir(&dir.join(PRIVATE_KEY_PATH))?;
-    trust::ensure_dirs(dir)?;
+    trust::ensure_dirs(dir)
+}
+
+fn prepare_at(
+    dir: &Path,
+    identity: &ApplicationIdentity,
+    now: SystemTime,
+) -> io::Result<CertificateInfo> {
+    let _guard = lock_own_pair();
+    prepare_dirs(dir)?;
     TrustList::new(dir).migrate()?;
     discard_unpaired_keypair(dir)?;
 
@@ -94,6 +157,13 @@ pub fn prepare_own_certificate(
         match check_existing(&cert_bytes, &key_bytes, identity) {
             Ok(summary) => {
                 restrict_private_key(&key_path)?;
+                if !summary.is_valid_at(now) {
+                    tracing::warn!(
+                        path = %cert_path.display(),
+                        thumbprint = %summary.thumbprint,
+                        "自分の証明書が有効期間の外ですが、作り直さずに使います。相手に断られることがあります。機械の時計を確かめ、時計が正しければ証明書を作り直してください"
+                    );
+                }
                 return Ok(summary);
             }
             Err(reason) => {
@@ -102,12 +172,45 @@ pub fn prepare_own_certificate(
                     %reason,
                     "自分の証明書が設定と合わないため、鍵と証明書を作り直します。相手は新しい証明書を信頼し直す必要があります"
                 );
-                std::fs::remove_file(&cert_path)?;
-                std::fs::remove_file(&key_path)?;
             }
         }
     }
+    install_new_pair(dir, identity)
+}
 
+/// 新しい組を別の名前で作り、今の組と置き換える。失敗したら元の組を残す。
+fn install_new_pair(dir: &Path, identity: &ApplicationIdentity) -> io::Result<CertificateInfo> {
+    let cert_path = dir.join(CERTIFICATE_PATH);
+    let key_path = dir.join(PRIVATE_KEY_PATH);
+    let previous_cert = match std::fs::read(&cert_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    // 固定の名前なので、途中で落ちて残ったものは次の生成が上書きする。
+    let new_cert = dir.join(format!("{CERTIFICATE_PATH}.new"));
+    let new_key = dir.join(format!("{PRIVATE_KEY_PATH}.new"));
+    let installed = create_pair(identity, &new_cert, &new_key).and_then(|summary| {
+        replace_pair(
+            (&new_cert, &cert_path),
+            (&new_key, &key_path),
+            previous_cert.as_deref(),
+        )?;
+        Ok(summary)
+    });
+    if installed.is_err() {
+        let _ = std::fs::remove_file(&new_key);
+        let _ = std::fs::remove_file(&new_cert);
+    }
+    installed
+}
+
+/// 組を作って書き、読み戻して使えることを確かめる。
+fn create_pair(
+    identity: &ApplicationIdentity,
+    cert_path: &Path,
+    key_path: &Path,
+) -> io::Result<CertificateInfo> {
     let description = ApplicationDescription {
         application_uri: identity.application_uri.as_str().into(),
         application_name: LocalizedText::new("", &identity.application_name),
@@ -115,27 +218,53 @@ pub fn prepare_own_certificate(
     };
     let mut data = X509Data::from((description, Some(identity.hosts.clone())));
     data.certificate_duration_days = CERTIFICATE_DURATION_DAYS;
-    let (cert, _) = CertificateStore::create_certificate_and_key(
-        &data, false, &cert_path, &key_path,
-    )
-    .map_err(|reason| io::Error::other(format!("証明書と秘密鍵を作れませんでした: {reason}")))?;
-    restrict_private_key(&key_path)?;
+    let failed =
+        |reason: String| io::Error::other(format!("証明書と秘密鍵を作れませんでした: {reason}"));
+    CertificateStore::create_certificate_and_key(&data, true, cert_path, key_path)
+        .map_err(failed)?;
+    restrict_private_key(key_path)?;
+    for path in [cert_path, key_path] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()?;
+    }
+    let cert = load_pair(&std::fs::read(cert_path)?, &std::fs::read(key_path)?).map_err(failed)?;
     Ok(info::summarize(&cert))
 }
 
-/// 読み込んだ組を使えるか。使えなければ理由を返す。
+/// `(新しいファイル, 置き先)` の証明書と秘密鍵を、名前を変えて置き換える。
+/// 秘密鍵を置き換えられなければ、証明書を元（無かったなら無い状態）に戻す。
+fn replace_pair(
+    cert: (&Path, &Path),
+    key: (&Path, &Path),
+    previous_cert: Option<&[u8]>,
+) -> io::Result<()> {
+    trust::retry_shared(|| std::fs::rename(cert.0, cert.1))?;
+    let Err(error) = trust::retry_shared(|| std::fs::rename(key.0, key.1)) else {
+        return Ok(());
+    };
+    let restored = match previous_cert {
+        Some(bytes) => trust::write_verified(cert.1, bytes),
+        None => std::fs::remove_file(cert.1),
+    };
+    if let Err(restore_error) = restored {
+        tracing::error!(
+            path = %cert.1.display(),
+            error = %restore_error,
+            "証明書を元に戻せませんでした。次に用意するときに作り直します"
+        );
+    }
+    Err(error)
+}
+
+/// 読み込んだ組を使えるか。使えなければ理由を返す。有効期間は見ない。
 fn check_existing(
     cert_bytes: &[u8],
     key_bytes: &[u8],
     identity: &ApplicationIdentity,
 ) -> Result<CertificateInfo, String> {
-    let cert = X509::from_der(cert_bytes)
-        .or_else(|_| X509::from_pem(cert_bytes))
-        .map_err(|_| "証明書を解釈できません".to_owned())?;
-    let key = PrivateKey::from_pem(key_bytes).map_err(|_| "秘密鍵を解釈できません".to_owned())?;
-    if !key_matches(&cert, &key) {
-        return Err("秘密鍵が証明書の公開鍵と組になりません".to_owned());
-    }
+    let cert = load_pair(cert_bytes, key_bytes)?;
     cert.is_application_uri_valid(&identity.application_uri)
         .map_err(|_| {
             format!(
@@ -147,11 +276,19 @@ fn check_existing(
         cert.is_hostname_valid(host)
             .map_err(|_| format!("ホスト {host} が載っていません"))?;
     }
-    let summary = info::summarize(&cert);
-    if !summary.is_valid_at(SystemTime::now()) {
-        return Err("有効期間の外です".to_owned());
+    Ok(info::summarize(&cert))
+}
+
+/// 証明書と秘密鍵を解釈し、組になっていることを確かめる。
+fn load_pair(cert_bytes: &[u8], key_bytes: &[u8]) -> Result<X509, String> {
+    let cert = X509::from_der(cert_bytes)
+        .or_else(|_| X509::from_pem(cert_bytes))
+        .map_err(|_| "証明書を解釈できません".to_owned())?;
+    let key = PrivateKey::from_pem(key_bytes).map_err(|_| "秘密鍵を解釈できません".to_owned())?;
+    if !key_matches(&cert, &key) {
+        return Err("秘密鍵が証明書の公開鍵と組になりません".to_owned());
     }
-    Ok(summary)
+    Ok(cert)
 }
 
 /// 秘密鍵で署名したものを、証明書の公開鍵で検証できるか。
@@ -226,6 +363,8 @@ fn protect_private_dir(key: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn identity() -> ApplicationIdentity {
@@ -268,6 +407,116 @@ mod tests {
             renamed.thumbprint, with_host.thumbprint,
             "URI が違えば作り直す"
         );
+    }
+
+    fn pair(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::fs::read(dir.join(CERTIFICATE_PATH)).expect("証明書"),
+            std::fs::read(dir.join(PRIVATE_KEY_PATH)).expect("秘密鍵"),
+        )
+    }
+
+    /// 時計が進みすぎても戻りすぎても、鍵も証明書も変えない。
+    #[test]
+    fn a_wrong_clock_keeps_the_pair() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path();
+        let first = prepare_own_certificate(dir, &identity()).expect("初回に作る");
+        let files = pair(dir);
+        let day = Duration::from_secs(86_400);
+        for now in [
+            first.not_after.expect("終わり") + day,
+            first.not_before.expect("始まり") - 3_650 * day,
+        ] {
+            let summary = prepare_at(dir, &identity(), now).expect("そのまま使う");
+            assert_eq!(summary, first);
+            assert!(!summary.is_valid_at(now), "呼び出し側は期間の外だと分かる");
+            assert_eq!(pair(dir), files);
+        }
+        // ほかの理由の作り直しは、時計が狂っていても働く。
+        let later = first.not_after.expect("終わり") + day;
+        let moved = prepare_at(dir, &identity().with_host("plc.example.com"), later)
+            .expect("ホストが無ければ作り直す");
+        assert_ne!(moved.thumbprint, first.thumbprint);
+    }
+
+    #[test]
+    fn regeneration_replaces_the_pair_and_leaves_nothing_behind() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path().join("pki");
+        let first = regenerate_own_certificate(&dir, &identity()).expect("無ければ作る");
+        let old = pair(&dir);
+        let second = regenerate_own_certificate(&dir, &identity()).expect("作り直す");
+        assert_ne!(second.thumbprint, first.thumbprint);
+        let new = pair(&dir);
+        assert!(new.0 != old.0 && new.1 != old.1, "鍵ごと替える");
+        assert_eq!(
+            prepare_own_certificate(&dir, &identity()).expect("そのまま使える"),
+            second
+        );
+        for sub in ["own", "private"] {
+            let files = std::fs::read_dir(dir.join(sub)).expect("一覧").count();
+            assert_eq!(files, 1, "{sub} に作りかけを残さない");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = |path: &str| {
+                let metadata = std::fs::metadata(dir.join(path)).expect("権限を読む");
+                metadata.permissions().mode() & 0o777
+            };
+            assert_eq!(mode(PRIVATE_KEY_PATH), 0o600);
+            assert_eq!(mode("private"), 0o700);
+        }
+    }
+
+    /// 新しい組を作れない・置き換えられないときは、元の組が残る。
+    #[test]
+    fn failed_regeneration_keeps_the_previous_pair() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path().join("pki");
+        let first = prepare_own_certificate(&dir, &identity()).expect("初回に作る");
+        let files = pair(&dir);
+
+        // 新しい秘密鍵を書く場所をふさぐ。
+        let blocked = dir.join(format!("{PRIVATE_KEY_PATH}.new"));
+        std::fs::create_dir(&blocked).expect("ふさぐ");
+        regenerate_own_certificate(&dir, &identity()).expect_err("作れない");
+        assert_eq!(pair(&dir), files);
+        std::fs::remove_dir(&blocked).expect("戻す");
+
+        // 証明書を置き換えた後に、秘密鍵の置き換えだけが失敗する。
+        let key_path = dir.join(PRIVATE_KEY_PATH);
+        let aside = root.path().join("key.pem");
+        std::fs::rename(&key_path, &aside).expect("秘密鍵をよける");
+        std::fs::create_dir_all(key_path.join("occupied")).expect("置き換えられない秘密鍵");
+        regenerate_own_certificate(&dir, &identity()).expect_err("置き換えられない");
+        std::fs::remove_dir_all(&key_path).expect("戻す");
+        std::fs::rename(&aside, &key_path).expect("戻す");
+        assert_eq!(pair(&dir), files, "証明書を元に戻す");
+        assert_eq!(
+            prepare_own_certificate(&dir, &identity()).expect("元の組を使う"),
+            first
+        );
+    }
+
+    /// 置き換えの途中（証明書だけが新しい）で落ちたら、次の用意で組を作り直す。
+    #[test]
+    fn interrupted_replacement_is_not_used_as_a_pair() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path();
+        prepare_own_certificate(dir, &identity()).expect("初回に作る");
+        let new_cert = dir.join(format!("{CERTIFICATE_PATH}.new"));
+        let new_key = dir.join(format!("{PRIVATE_KEY_PATH}.new"));
+        let half = create_pair(&identity(), &new_cert, &new_key).expect("新しい組");
+        std::fs::rename(&new_cert, dir.join(CERTIFICATE_PATH)).expect("証明書だけ替える");
+
+        let summary = prepare_own_certificate(dir, &identity()).expect("作り直す");
+        assert_ne!(summary, half);
+        let (cert, key) = pair(dir);
+        assert_eq!(check_existing(&cert, &key, &identity()), Ok(summary));
+        assert!(!new_key.exists(), "残った作りかけの秘密鍵も無くなる");
     }
 
     #[test]

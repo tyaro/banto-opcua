@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use banto_opcua_core::{MessageSecurityMode, Password, SecurityPolicy, UserTokenType};
+use banto_opcua_core::{
+    CertificateSha256, MessageSecurityMode, Password, SecurityPolicy, UserTokenType,
+};
 
 /// セッションを開く利用者。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum ReconnectPolicy {
     /// 切れたらすぐに 1 回張り直し、失敗するたびに待ち時間を倍にする。
     /// `max_retries` を使い切ると諦め、以降の呼び出しは [`ReconnectPolicy::Disabled`] と
     /// 同じく、すべて [`crate::Error::Disconnected`] を返す。
+    ///
+    /// Sign で UserName を使う接続には指定できない（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
     Automatic {
         /// 張り直しに 1 回失敗した後の、最初の待ち時間。
         initial_delay: Duration,
@@ -182,8 +186,8 @@ pub struct ClientConfig {
     /// 自分の鍵と証明書、サーバーの証明書の信頼の一覧を置くディレクトリ（ADR-0009）。
     ///
     /// SecurityPolicy が `None` でなければ要る（[`Self::trust_all_server_certificates`] の
-    /// 試験のほか）。鍵と証明書は初回に作り、ApplicationUri が変わったか有効期間の外なら
-    /// 作り直す（サーバーの管理者は信頼し直す）。初めて会うサーバーの証明書は拒否の一覧に
+    /// 試験のほか）。鍵と証明書は初回に作り、ApplicationUri が変わったら
+    /// 作り直す（サーバーの管理者は信頼し直す）。有効期間の外でも作り直さず、警告を出して使う。初めて会うサーバーの証明書は拒否の一覧に
     /// 置かれ、接続は [`crate::Error::ServerCertificateUntrusted`] になる。利用する側が
     /// 拇印を確かめて [`crate::TrustList::trust`] で信頼に移すと、次の接続から通る。
     /// 未設定なら一時ディレクトリを使い、切断で消す。
@@ -198,6 +202,18 @@ pub struct ClientConfig {
     /// 有効期間・ホスト名・ApplicationUri の検査は続ける。本番の信頼の一覧を書き換えない
     /// よう、[`Self::pki_dir`] と一緒には使えない（一覧は接続ごとの一時ディレクトリに置く）。
     pub trust_all_server_certificates: bool,
+    /// この接続の相手として固定する、サーバーの証明書の SHA-256（ADR-0009）。既定は固定しない。
+    ///
+    /// 信頼の一覧は `pki_dir` を使うすべての接続で共有なので、一覧だけでは、別の相手として
+    /// 信頼したサーバーにつながっても気付けない。固定すると、違う証明書のサーバーには
+    /// 信頼の一覧にあっても [`Self::trust_all_server_certificates`] でもつながず、SecureChannel を
+    /// 開く前に [`crate::Error::ServerCertificateMismatch`] を返す。一覧の信頼などの検査も続ける。
+    /// 値は [`crate::EndpointInfo::server_certificate`] や [`crate::TrustList`] の
+    /// [`crate::model::CertificateInfo::sha256`]。SecurityPolicy `None` では使えない。
+    ///
+    /// Sign で UserName を使い、[`ReconnectPolicy::Automatic`] にする組は、固定の有無によらず
+    /// 設定の検査で断る（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
+    pub expected_server_certificate: Option<CertificateSha256>,
 }
 
 const DEFAULT_MAX_NODES_PER_READ: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -224,6 +240,7 @@ impl ClientConfig {
             application_name: "banto-opcua-client".to_owned(),
             application_uri: "urn:banto:opcua:client".to_owned(),
             trust_all_server_certificates: false,
+            expected_server_certificate: None,
         }
     }
 
@@ -279,6 +296,13 @@ impl ClientConfig {
         self
     }
 
+    /// この接続の相手を、証明書の SHA-256 で固定する
+    /// （[`Self::expected_server_certificate`]）。文字列からは `parse` で作る。
+    pub fn with_expected_server_certificate(mut self, sha256: CertificateSha256) -> Self {
+        self.expected_server_certificate = Some(sha256);
+        self
+    }
+
     /// セッションの確立を待つ時間を設定する。
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
@@ -316,6 +340,9 @@ impl ClientConfig {
     }
 
     /// 接続が切れたときに張り直すかを設定する。
+    ///
+    /// Sign で UserName を使う接続を [`ReconnectPolicy::Automatic`] にすると、接続の前に
+    /// エラーになる。
     pub fn with_reconnect(mut self, reconnect: ReconnectPolicy) -> Self {
         self.reconnect = reconnect;
         self
@@ -340,6 +367,21 @@ impl ClientConfig {
         if !secure && self.identity.token_type() == UserTokenType::UserName {
             return Err(
                 "SecurityPolicy None では UserName を使えません（パスワードが平文になります）"
+                    .to_owned(),
+            );
+        }
+        if !secure && self.expected_server_certificate.is_some() {
+            return Err(
+                "SecurityPolicy None ではサーバーの証明書を確かめないので、証明書を固定できません"
+                    .to_owned(),
+            );
+        }
+        if self.security_mode == MessageSecurityMode::Sign
+            && self.identity.token_type() == UserTokenType::UserName
+            && matches!(self.reconnect, ReconnectPolicy::Automatic { .. })
+        {
+            return Err(
+                "署名だけ（Sign）の接続で UserName を使うときは、自動再接続を使えません（張り直しでは、相手の確かめが最初の接続と同じ強さにならないため）。SignAndEncrypt にするか、自動再接続を止めてください"
                     .to_owned(),
             );
         }
@@ -461,7 +503,33 @@ mod tests {
                 .validate(),
             Ok(())
         );
+        let automatic = ReconnectPolicy::Automatic {
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(30),
+            max_retries: None,
+        };
+        let sign = config
+            .clone()
+            .with_security(SecurityPolicy::Basic256Sha256, MessageSecurityMode::Sign)
+            .with_pki_dir("pki");
+        for valid in [
+            sign.clone().with_user_name("operator", "secret"),
+            sign.clone().with_reconnect(automatic),
+            secure(config.clone())
+                .with_pki_dir("pki")
+                .with_user_name("operator", "secret")
+                .with_reconnect(automatic),
+        ] {
+            assert_eq!(valid.validate(), Ok(()), "{valid:?}");
+        }
         for invalid in [
+            sign.clone()
+                .with_user_name("operator", "secret")
+                .with_reconnect(automatic),
+            sign.clone()
+                .with_user_name("operator", "secret")
+                .with_expected_server_certificate(CertificateSha256::new([1; 32]))
+                .with_reconnect(automatic),
             config
                 .clone()
                 .with_security(SecurityPolicy::Basic256Sha256, MessageSecurityMode::None),
@@ -469,6 +537,9 @@ mod tests {
                 .clone()
                 .with_security(SecurityPolicy::None, MessageSecurityMode::Sign),
             config.clone().with_user_name("operator", "secret"),
+            config
+                .clone()
+                .with_expected_server_certificate(CertificateSha256::new([1; 32])),
             secure(config.clone()),
             secure(config.clone())
                 .with_pki_dir("pki")
