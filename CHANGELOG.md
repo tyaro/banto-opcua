@@ -5,7 +5,7 @@
 
 ## [Unreleased]
 
-自分の証明書を時計のせいで作り直さないようにし、クライアントに、接続ごとに相手の証明書を固定する口を足す（ADR-0009 の 2026-12-28 の追記、banto-industrial#1017）。
+自分の証明書を時計のせいで作り直さないようにし、クライアントに、接続ごとに相手の証明書を固定する口を足す。知らない相手の証明書の保存に上限を付ける（ADR-0009 の 2026-12-28 の追記、banto-industrial#1017）。
 
 ### 追加
 
@@ -13,9 +13,16 @@
 - サーバーの `ServerConfig::application_identity()`。`regenerate_own_certificate` に渡す、起動のときと同じ名乗り。
 - クライアントの `ClientConfig::with_expected_server_certificate(CertificateSha256)`。サーバーの証明書が違えば、信頼の一覧にあっても `trust_all_server_certificates` でも、SecureChannel を開く前に `Error::ServerCertificateMismatch { certificate }` を返す。信頼の一覧には何も足さない。SecurityPolicy `None` とは一緒に使えない。Sign で自動再接続にする組は、利用者と固定の有無によらず、設定の検査で断る（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
 - core の `CertificateSha256`（証明書の DER 全体の SHA-256）。16 進 64 桁の文字列から `parse` で作れ、大文字・小文字と区切り（`:`、空白）を問わない。`CertificateInfo::sha256` に載り、`OpcUaClient::endpoints` と `TrustList` の結果で見える。
+- pki の `TrustList::pending_recorder()` と `PendingRecorder::record(der)`。サーバーが、接続の処理の中から知らないクライアントの証明書を上限の範囲で保存する口（利用する側が呼ぶ必要はない）。
 
 ### 変更
 
+- 知らない相手の証明書を `rejected/` へ保存する前に上限を確かめる（ADR-0009 の「拒否の一覧の上限」）。1 枚 16 KiB（DER）、新しい保存は同じ `pki_dir` で 1 秒に 1 枚、全部で 100 枚まで。いっぱいなら古いものから入れ替え、`trusted/` にもあるものは残す。保存しなくても断ることは変わらない。一覧に出ない相手は、証明書のファイルを受け取って `TrustList::add_trusted` で取り込む。前の版で溜まった 100 枚を超える分は、サーバーの起動とクライアントの接続のときに古いものから消す。
+- `TrustList::reject` は、拒否の一覧が 100 枚を超えたら、対象自身を除いて古いものを消す。明示して断った記録も後から入れ替わりうるので、残したい利用側は自分で持つ。
+- `TrustList` の操作を、同じ `pki_dir` ではプロセスの中で 1 つずつ行う。
+- **互換でない変更:** `TrustList::add_pending` の返り値の状態を `Option<TrustState>` にした。`None` は上限のために保存しなかったこと（信頼していないことは `Rejected` と同じ）。クライアントの接続は、そのときも `Error::ServerCertificateUntrusted` か `Error::ServerCertificateMismatch` を返す。
+- async-opcua の固定を、知らないクライアントの証明書を保存する前に渡す口を足した fork（`875cdad`、[fork PR #3](https://github.com/tyaro/async-opcua/pull/3)）へ移した（ADR-0001）。
+- async-opcua の固定を、さらに知らない・拒否済みの証明書を断るたびの警告を出さない fork（`87b1280`、[fork PR #4](https://github.com/tyaro/async-opcua/pull/4)）へ移した。サーバーのこの 2 つの警告は banto-opcua の間引いた警告だけになり、新しく保留に置いたときは拇印を info で 1 行出す（ADR-0001、ADR-0009）。
 - `prepare_own_certificate`（サーバーの起動とクライアントの接続）は、自分の証明書が有効期間の外でも作り直さず、警告を出してそのまま使う。前は鍵ごと作り直し、時計が狂って起動するたびに拇印が変わっていた。期限が切れたら `CertificateInfo::is_valid_at` で見て、`regenerate_own_certificate` を呼ぶ。
 - ApplicationUri・ホストの変更や壊れたファイルで作り直すときも、新しい組を作り終えてから置き換える。同じプロセスの中では、組の確認と作り直しを 1 つずつ行う。
 - `CertificateInfo` に項目 `sha256`（`Option`）が増えたので、`==` と `Hash` の対象も増える。`CertificateInfo::new` の引数は同じで、`with_sha256` で足す。

@@ -11,6 +11,7 @@ use std::{
 };
 
 use opcua::{
+    crypto::X509,
     server::{ServerBuilder, ServerEndpoint, ServerHandle},
     types::DataValue,
 };
@@ -178,6 +179,16 @@ impl OpcUaServer {
                 ServerEndpoint::new(&path, ua_policy(policy), ua_mode(mode), &[]),
             );
         }
+        // 知らない証明書は、上限を確かめてから拒否の一覧へ置く。async-opcua に任せると
+        // 認証前の相手が何枚でも置ける（ADR-0009）。
+        let trust_list = TrustList::new(pki.path());
+        let recorder = trust_list.pending_recorder().map_err(Error::Pki)?;
+        let builder =
+            builder.with_rejected_certificate_handler(Arc::new(move |certificate: &X509| {
+                if let Ok(der) = certificate.to_der() {
+                    recorder.record(&der);
+                }
+            }));
         let mut builder = builder.with_node_manager(fixed_tags::node_manager(
             namespace_uri.clone(),
             handlers
@@ -195,7 +206,6 @@ impl OpcUaServer {
             .max_subscriptions_per_session = config.max_subscriptions_per_session.get();
         let (server, handle) = builder.build().map_err(Error::Build)?;
         let fixed_tags = FixedTags::register(&handle, &namespace_uri, config.sample_tags)?;
-        let pki_dir = pki.path().to_path_buf();
 
         // 一時ディレクトリはタスクが所有する。Drop が先に消すと、停止前の
         // サーバーが証明書を読めなくなる。`pki_dir` は呼び出し側が所有し、消さない。
@@ -211,7 +221,7 @@ impl OpcUaServer {
             fixed_tags,
             certificate,
             certificate_der,
-            trust_list: TrustList::new(pki_dir),
+            trust_list,
             log,
             task: Some(task),
         })
@@ -285,6 +295,8 @@ impl RunningServer {
     ///
     /// 初めて来たクライアントの証明書は拒否の一覧に置かれ、接続は断られる。管理者が
     /// [`TrustList::trust`] で信頼に移すと、次の接続から受け付ける（再起動は要らない）。
+    /// 知らない証明書の保存には上限があり（[`TrustList`]）、一覧に出ない相手の証明書は
+    /// ファイルで受け取って [`TrustList::add_trusted`] で取り込む。
     /// `pki_dir` を設定していなければ、一覧は停止で消える。
     pub fn trust_list(&self) -> &TrustList {
         &self.trust_list

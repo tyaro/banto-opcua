@@ -7,7 +7,7 @@
 //!   own/cert.der         自分のアプリケーションインスタンス証明書（自己署名）
 //!   private/private.pem  その秘密鍵（Unix では 0600、親は 0700）
 //!   trusted/             信頼する相手の証明書
-//!   rejected/            信頼していない相手の証明書。初めて来た証明書もここに置かれる
+//!   rejected/            信頼していない相手の証明書。初めて来た証明書もここに置かれる（上限つき）
 //! ```
 //!
 //! 相手の証明書の判断は async-opcua が接続のたびにこのディレクトリを読んで行う。
@@ -15,6 +15,7 @@
 //! 公開 API に async-opcua の型は出さない（ADR-0001）。
 
 mod info;
+mod limit;
 mod own;
 mod trust;
 
@@ -22,7 +23,7 @@ pub use own::{
     ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, RegenerateError,
     prepare_own_certificate, regenerate_own_certificate,
 };
-pub use trust::{TrustList, TrustState, TrustedCertificate};
+pub use trust::{PendingRecorder, TrustList, TrustState, TrustedCertificate};
 
 #[doc(inline)]
 pub use banto_opcua_core::{CertificateInfo, CertificateSha256};

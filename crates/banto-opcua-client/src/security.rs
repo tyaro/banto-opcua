@@ -176,6 +176,7 @@ pub(crate) fn select_endpoint(
 ///   信頼の一覧には何も足さない。
 /// - 一覧に無ければ拒否の一覧へ置き（保留）、[`Error::ServerCertificateUntrusted`]。
 ///   [`ClientConfig::trust_all_server_certificates`] なら信頼の一覧へ置いて続ける。
+///   拒否の一覧の上限のために保存しなかったときも同じ。
 /// - 拒否の一覧にあれば [`Error::ServerCertificateUntrusted`]。
 /// - 信頼していても有効期間・ホスト名・ApplicationUri が合わなければ
 ///   [`Error::ServerCertificateInvalid`]。
@@ -209,11 +210,11 @@ pub(crate) fn check_server_certificate(
     }
     let (certificate, state) = if config.trust_all_server_certificates {
         let certificate = list.add_trusted(&der).map_err(Error::Pki)?;
-        (certificate, TrustState::Trusted)
+        (certificate, Some(TrustState::Trusted))
     } else {
         list.add_pending(&der).map_err(Error::Pki)?
     };
-    if state != TrustState::Trusted {
+    if state != Some(TrustState::Trusted) {
         return Err(Error::ServerCertificateUntrusted {
             certificate: Box::new(certificate),
         });
@@ -478,6 +479,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// 上限のために保存しなかった証明書も、保存したときと同じエラーと要約で断る。
+    #[test]
+    fn certificates_over_the_storage_limit_are_refused_the_same_way() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path().join("server");
+        let identity = (0..400).fold(
+            banto_opcua_pki::ApplicationIdentity::new("server", "urn:banto:test:server"),
+            |identity, index| identity.with_host(&format!("{index}-{}.example", "x".repeat(50))),
+        );
+        banto_opcua_pki::prepare_own_certificate(&dir, &identity).expect("大きい証明書を作る");
+        let (mut endpoint, _) =
+            server(root.path().join("other").as_path(), "urn:banto:test:server");
+        let der = std::fs::read(dir.join(banto_opcua_pki::CERTIFICATE_PATH)).expect("DER");
+        let info = certificate_info(&der).expect("要約");
+        endpoint.server_certificate = opcua::types::ByteString::from(der.clone());
+
+        let pki = root.path().join("client");
+        let config = ClientConfig::new("opc.tcp://127.0.0.1:4840/")
+            .with_security(
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::SignAndEncrypt,
+            )
+            .with_pki_dir(&pki);
+        let err = check_server_certificate(&endpoint, &config, &pki).expect_err("初対面");
+        assert!(
+            matches!(&err, Error::ServerCertificateUntrusted { certificate } if **certificate == info),
+            "{err}"
+        );
+        let other = banto_opcua_core::CertificateSha256::new([7; 32]);
+        let pinned = config.clone().with_expected_server_certificate(other);
+        let err = check_server_certificate(&endpoint, &pinned, &pki).expect_err("固定と違う");
+        assert!(
+            matches!(&err, Error::ServerCertificateMismatch { certificate } if **certificate == info),
+            "{err}"
+        );
+        let list = TrustList::new(&pki);
+        assert_eq!(list.certificates().expect("一覧"), [], "保存していない");
+        list.add_trusted(&der).expect("管理者は取り込める");
+        check_server_certificate(&endpoint, &config, &pki).expect("信頼すれば通る");
     }
 
     /// 固定と違う証明書は、信頼済みでも、全部を信頼する設定でも断り、信頼の一覧を変えない。

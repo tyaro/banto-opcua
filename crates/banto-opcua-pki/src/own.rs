@@ -132,6 +132,7 @@ impl ApplicationIdentity {
 /// - 無ければ 2048 ビットの RSA 鍵と、有効期間 5 年の証明書を作る。期間は今の時計から
 ///   数えるので、時計が大きく狂ったまま初回を迎えた証明書も、管理者が作り直す。
 /// - 旧い名前の信頼の一覧を、拇印だけの名前へ移す（[`crate::TrustList::migrate`]）。
+/// - 拒否の一覧が上限（[`crate::TrustList`]）を超えていたら、古いものから減らす。
 ///
 /// 作り直したことは、返り値の [`CertificateInfo`] の拇印を前の拇印と比べて分かる。
 ///
@@ -185,6 +186,7 @@ pub fn regenerate_own_certificate(
 
 /// 組の確認と置き換えを、プロセスの中で 1 つずつにする。複数の接続が 1 つの `pki_dir` を
 /// 使うとき、置き換えの途中の組違いをほかの接続が見て作り直さないようにする。
+/// 持ったまま信頼の一覧のロック（`limit.rs`）を取る。逆の順では取らない。
 fn lock_own_pair() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
@@ -203,7 +205,7 @@ fn prepare_at(
 ) -> io::Result<CertificateInfo> {
     let _guard = lock_own_pair();
     prepare_dirs(dir)?;
-    TrustList::new(dir).migrate()?;
+    TrustList::new(dir).tidy()?;
     discard_unpaired_keypair(dir)?;
 
     let cert_path = dir.join(CERTIFICATE_PATH);
