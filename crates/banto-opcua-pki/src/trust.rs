@@ -532,7 +532,16 @@ impl PendingRecorder {
             return Ok(Pended::NotStored(NotStored::TooFrequent));
         }
         let cert = X509::from_der(der).map_err(|_| info::invalid_certificate())?;
-        self.list.pend(&mut state, &cert, now)
+        let outcome = self.list.pend(&mut state, &cert, now)?;
+        drop(state);
+        // 新しく置くのは頻度の枠まで（1 秒に 1 枚）。Subject は相手が決める文字なので出さない。
+        if outcome == Pended::Stored {
+            tracing::info!(
+                thumbprint = %info::thumbprint(&cert),
+                "知らない相手の証明書を確認待ちに置きました"
+            );
+        }
+        Ok(outcome)
     }
 }
 

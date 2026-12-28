@@ -74,8 +74,9 @@ banto-opcua は資格情報を持たない。クライアントの証明書は `
 いっぱいなら古いものから入れ替える（`trusted/` にもあるものは残す）。保存しなくても断る
 ことは変わらない。管理者は `RunningServer::trust_list()` で
 一覧を見て信頼に移す。一覧に出ない相手は、証明書のファイルを受け取って
-`TrustList::add_trusted` で取り込む。async-opcua の `tracing` の行は接続の数だけ増えるので、
-ファイルへ書くなら書き先に上限を付ける（ADR-0009）。受け付けた・断ったセッションと理由は
+`TrustList::add_trusted` で取り込む。知らない・拒否済みの証明書の警告は間引いたものだけだが、
+不正な要求などほかの `tracing` の行は接続の数だけ出うるので、ファイルへ書くなら書き先に上限を
+付ける（ADR-0009）。受け付けた・断ったセッションと理由は
 `RunningServer::security_events()`。設計は [ADR-0009](docs/adr/0009-phase3-security.md)。
 書き込みは `OpcUaServer::start_with_write_handler` で渡す `WriteHandler` を通してだけ
 受け付ける（`start_with_handlers` でも渡せる）。`OpcUaServer::start` で起動したサーバーは読み取り専用のまま。

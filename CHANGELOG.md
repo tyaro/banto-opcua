@@ -22,6 +22,7 @@
 - `TrustList` の操作を、同じ `pki_dir` ではプロセスの中で 1 つずつ行う。
 - **互換でない変更:** `TrustList::add_pending` の返り値の状態を `Option<TrustState>` にした。`None` は上限のために保存しなかったこと（信頼していないことは `Rejected` と同じ）。クライアントの接続は、そのときも `Error::ServerCertificateUntrusted` か `Error::ServerCertificateMismatch` を返す。
 - async-opcua の固定を、知らないクライアントの証明書を保存する前に渡す口を足した fork（`875cdad`、[fork PR #3](https://github.com/tyaro/async-opcua/pull/3)）へ移した（ADR-0001）。
+- async-opcua の固定を、さらに知らない・拒否済みの証明書を断るたびの警告を出さない fork（`87b1280`、[fork PR #4](https://github.com/tyaro/async-opcua/pull/4)）へ移した。サーバーのこの 2 つの警告は banto-opcua の間引いた警告だけになり、新しく保留に置いたときは拇印を info で 1 行出す（ADR-0001、ADR-0009）。
 - `prepare_own_certificate`（サーバーの起動とクライアントの接続）は、自分の証明書が有効期間の外でも作り直さず、警告を出してそのまま使う。前は鍵ごと作り直し、時計が狂って起動するたびに拇印が変わっていた。期限が切れたら `CertificateInfo::is_valid_at` で見て、`regenerate_own_certificate` を呼ぶ。
 - ApplicationUri・ホストの変更や壊れたファイルで作り直すときも、新しい組を作り終えてから置き換える。同じプロセスの中では、組の確認と作り直しを 1 つずつ行う。
 - `CertificateInfo` に項目 `sha256`（`Option`）が増えたので、`==` と `Hash` の対象も増える。`CertificateInfo::new` の引数は同じで、`with_sha256` で足す。
