@@ -53,7 +53,8 @@ pub enum ReconnectPolicy {
     /// `max_retries` を使い切ると諦め、以降の呼び出しは [`ReconnectPolicy::Disabled`] と
     /// 同じく、すべて [`crate::Error::Disconnected`] を返す。
     ///
-    /// Sign で UserName を使う接続には指定できない（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
+    /// Sign の接続には、利用者と固定の有無によらず指定できない（接続の前にエラー。ADR-0009 の
+    /// 「自動再接続の制限」）。
     Automatic {
         /// 張り直しに 1 回失敗した後の、最初の待ち時間。
         initial_delay: Duration,
@@ -211,7 +212,7 @@ pub struct ClientConfig {
     /// 値は [`crate::EndpointInfo::server_certificate`] や [`crate::TrustList`] の
     /// [`crate::model::CertificateInfo::sha256`]。SecurityPolicy `None` では使えない。
     ///
-    /// Sign で UserName を使い、[`ReconnectPolicy::Automatic`] にする組は、固定の有無によらず
+    /// Sign で [`ReconnectPolicy::Automatic`] にする組は、利用者と固定の有無によらず
     /// 設定の検査で断る（接続の前にエラー。ADR-0009 の「自動再接続の制限」）。
     pub expected_server_certificate: Option<CertificateSha256>,
 }
@@ -341,8 +342,7 @@ impl ClientConfig {
 
     /// 接続が切れたときに張り直すかを設定する。
     ///
-    /// Sign で UserName を使う接続を [`ReconnectPolicy::Automatic`] にすると、接続の前に
-    /// エラーになる。
+    /// Sign の接続を [`ReconnectPolicy::Automatic`] にすると、接続の前にエラーになる。
     pub fn with_reconnect(mut self, reconnect: ReconnectPolicy) -> Self {
         self.reconnect = reconnect;
         self
@@ -377,11 +377,10 @@ impl ClientConfig {
             );
         }
         if self.security_mode == MessageSecurityMode::Sign
-            && self.identity.token_type() == UserTokenType::UserName
             && matches!(self.reconnect, ReconnectPolicy::Automatic { .. })
         {
             return Err(
-                "署名だけ（Sign）の接続で UserName を使うときは、自動再接続を使えません（張り直しでは、相手の確かめが最初の接続と同じ強さにならないため）。SignAndEncrypt にするか、自動再接続を止めてください"
+                "署名だけ（Sign）の接続では、自動再接続を使えません（張り直しでは、相手の確かめが最初の接続と同じ強さにならないため）。SignAndEncrypt にするか、自動再接続を止めてください"
                     .to_owned(),
             );
         }
@@ -513,8 +512,11 @@ mod tests {
             .with_security(SecurityPolicy::Basic256Sha256, MessageSecurityMode::Sign)
             .with_pki_dir("pki");
         for valid in [
+            sign.clone(),
             sign.clone().with_user_name("operator", "secret"),
-            sign.clone().with_reconnect(automatic),
+            secure(config.clone())
+                .with_pki_dir("pki")
+                .with_reconnect(automatic),
             secure(config.clone())
                 .with_pki_dir("pki")
                 .with_user_name("operator", "secret")
@@ -523,6 +525,10 @@ mod tests {
             assert_eq!(valid.validate(), Ok(()), "{valid:?}");
         }
         for invalid in [
+            sign.clone().with_reconnect(automatic),
+            sign.clone()
+                .with_expected_server_certificate(CertificateSha256::new([1; 32]))
+                .with_reconnect(automatic),
             sign.clone()
                 .with_user_name("operator", "secret")
                 .with_reconnect(automatic),

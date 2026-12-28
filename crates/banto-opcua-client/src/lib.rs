@@ -27,7 +27,8 @@ pub use security::EndpointInfo;
 /// 自分の証明書の作り直しと、サーバーの証明書の信頼の一覧（ADR-0009）。サーバーの
 /// クレートと同じもの。
 pub use banto_opcua_pki::{
-    ApplicationIdentity, TrustList, TrustState, TrustedCertificate, regenerate_own_certificate,
+    ApplicationIdentity, RegenerateError, TrustList, TrustState, TrustedCertificate,
+    regenerate_own_certificate,
 };
 pub use write::{WriteFailure, WriteOutcome};
 

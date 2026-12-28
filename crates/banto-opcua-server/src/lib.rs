@@ -37,7 +37,8 @@ pub use tag_manager::MonitoredItemCounts;
 
 /// 自分の証明書の作り直しと、証明書の信頼の一覧（ADR-0009）。クライアントのクレートと同じもの。
 pub use banto_opcua_pki::{
-    ApplicationIdentity, TrustList, TrustState, TrustedCertificate, regenerate_own_certificate,
+    ApplicationIdentity, RegenerateError, TrustList, TrustState, TrustedCertificate,
+    regenerate_own_certificate,
 };
 pub use write::{WriteFuture, WriteHandler};
 

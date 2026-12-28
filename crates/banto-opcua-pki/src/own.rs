@@ -1,7 +1,7 @@
 //! 自分の鍵と自己署名の証明書（ADR-0003、ADR-0009）。
 
 use std::{
-    io,
+    fmt, io,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
     time::SystemTime,
@@ -23,6 +23,57 @@ pub const PRIVATE_KEY_PATH: &str = "private/private.pem";
 /// 自己署名の証明書の有効日数。期限が来たら管理者が作り直し、拇印が変わる
 /// （相手は信頼し直す）。年に 1 回の作業にしないよう 5 年にする（ADR-0009）。
 const CERTIFICATE_DURATION_DAYS: u32 = 5 * 365 + 1;
+
+/// [`regenerate_own_certificate`] の失敗。組が元のままかどうかで分ける。
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RegenerateError {
+    /// 元の組はそのまま（元が無かったなら無いまま）。
+    Unchanged(io::Error),
+    /// 秘密鍵を置き換えられず、証明書を元に戻すことにも失敗した。組の状態が分からないので、
+    /// 起動し直す前に確かめる。そのまま起動すると、次の [`prepare_own_certificate`] が
+    /// 組違いを見つけて作り直し、拇印が変わる。
+    Inconsistent {
+        /// 秘密鍵を置き換えられなかった理由。
+        source: io::Error,
+        /// 証明書を元に戻せなかった理由。
+        restore: io::Error,
+    },
+}
+
+impl RegenerateError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Unchanged(error) => error,
+            Self::Inconsistent { ref source, .. } => {
+                io::Error::new(source.kind(), self.to_string())
+            }
+        }
+    }
+}
+
+impl fmt::Display for RegenerateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unchanged(error) => {
+                write!(f, "鍵と証明書を作り直せず、元の組はそのままです: {error}")
+            }
+            Self::Inconsistent { source, restore } => write!(
+                f,
+                "鍵と証明書の置き換えに失敗し（{source}）、証明書を元に戻すこともできませんでした（{restore}）。組の状態が分からないので、起動し直す前に確かめてください"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegenerateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unchanged(error) => Some(error),
+            Self::Inconsistent { source, .. } => Some(source),
+        }
+    }
+}
 
 /// 証明書に載せる、自分のアプリケーションの名乗り。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +133,8 @@ impl ApplicationIdentity {
 ///   数えるので、時計が大きく狂ったまま初回を迎えた証明書も、管理者が作り直す。
 /// - 旧い名前の信頼の一覧を、拇印だけの名前へ移す（[`crate::TrustList::migrate`]）。
 ///
+/// 作り直したことは、返り値の [`CertificateInfo`] の拇印を前の拇印と比べて分かる。
+///
 /// 存在を確かめられない、ファイルを読めない（権限エラー、一時的な I/O の失敗など）
 /// ときは、何も消さず何も作らずに `Err` を返す。中身が壊れているのと区別し、
 /// 一時的な障害で拇印を変えない。
@@ -102,7 +155,9 @@ pub fn prepare_own_certificate(
 /// [`prepare_own_certificate`] がもう一度作り直す。
 ///
 /// 新しい組を別の名前で作り終えてから置き換える。作れない、置き換えられないときは
-/// `Err` を返し、元の組を残す。置き換えの途中でプロセスや電源が落ちると新旧の組違いが
+/// `Err` を返す。置き換えた証明書を元に戻せた場合を含め、元の組が残れば
+/// [`RegenerateError::Unchanged`]、戻せなければ [`RegenerateError::Inconsistent`]。
+/// 置き換えの途中でプロセスや電源が落ちると新旧の組違いが
 /// 残りうるが、次の [`prepare_own_certificate`] が見つけて作り直すので、組違いのまま
 /// 使うことはない。
 ///
@@ -110,12 +165,15 @@ pub fn prepare_own_certificate(
 /// 起動時に読んだまま使い、新しい接続の鍵はその都度このディレクトリから読む。起動し直す
 /// までは、つながっている接続は続くが、暗号化・署名の新しい接続はすべて失敗する。止めてから
 /// 呼ぶのが確実。クライアントは、次の接続（自動再接続を含む）から新しい組を使う。
+///
+/// **同じ `dir` を複数のプロセスで共有しない。** 組を 1 つずつ扱うロックは、プロセスの中
+/// だけで効く。
 pub fn regenerate_own_certificate(
     dir: &Path,
     identity: &ApplicationIdentity,
-) -> io::Result<CertificateInfo> {
+) -> Result<CertificateInfo, RegenerateError> {
     let _guard = lock_own_pair();
-    prepare_dirs(dir)?;
+    prepare_dirs(dir).map_err(RegenerateError::Unchanged)?;
     let summary = install_new_pair(dir, identity)?;
     tracing::warn!(
         path = %dir.join(CERTIFICATE_PATH).display(),
@@ -175,29 +233,44 @@ fn prepare_at(
             }
         }
     }
-    install_new_pair(dir, identity)
+    install_new_pair(dir, identity).map_err(RegenerateError::into_io)
 }
 
-/// 新しい組を別の名前で作り、今の組と置き換える。失敗したら元の組を残す。
-fn install_new_pair(dir: &Path, identity: &ApplicationIdentity) -> io::Result<CertificateInfo> {
+/// 新しい組を別の名前で作り、今の組と置き換える。
+fn install_new_pair(
+    dir: &Path,
+    identity: &ApplicationIdentity,
+) -> Result<CertificateInfo, RegenerateError> {
+    install_new_pair_with(dir, identity, restore_certificate)
+}
+
+/// [`install_new_pair`] の本体。試験で、証明書を元に戻す処理を差し替える。
+fn install_new_pair_with(
+    dir: &Path,
+    identity: &ApplicationIdentity,
+    restore: impl FnOnce(&Path, Option<&[u8]>) -> io::Result<()>,
+) -> Result<CertificateInfo, RegenerateError> {
     let cert_path = dir.join(CERTIFICATE_PATH);
     let key_path = dir.join(PRIVATE_KEY_PATH);
     let previous_cert = match std::fs::read(&cert_path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => return Err(RegenerateError::Unchanged(error)),
     };
     // 固定の名前なので、途中で落ちて残ったものは次の生成が上書きする。
     let new_cert = dir.join(format!("{CERTIFICATE_PATH}.new"));
     let new_key = dir.join(format!("{PRIVATE_KEY_PATH}.new"));
-    let installed = create_pair(identity, &new_cert, &new_key).and_then(|summary| {
-        replace_pair(
-            (&new_cert, &cert_path),
-            (&new_key, &key_path),
-            previous_cert.as_deref(),
-        )?;
-        Ok(summary)
-    });
+    let installed = create_pair(identity, &new_cert, &new_key)
+        .map_err(RegenerateError::Unchanged)
+        .and_then(|summary| {
+            replace_pair(
+                (&new_cert, &cert_path),
+                (&new_key, &key_path),
+                previous_cert.as_deref(),
+                restore,
+            )?;
+            Ok(summary)
+        });
     if installed.is_err() {
         let _ = std::fs::remove_file(&new_key);
         let _ = std::fs::remove_file(&new_cert);
@@ -234,28 +307,37 @@ fn create_pair(
 }
 
 /// `(新しいファイル, 置き先)` の証明書と秘密鍵を、名前を変えて置き換える。
-/// 秘密鍵を置き換えられなければ、証明書を元（無かったなら無い状態）に戻す。
+/// 秘密鍵を置き換えられなければ、`restore` で証明書を元に戻す。
 fn replace_pair(
     cert: (&Path, &Path),
     key: (&Path, &Path),
     previous_cert: Option<&[u8]>,
-) -> io::Result<()> {
-    trust::retry_shared(|| std::fs::rename(cert.0, cert.1))?;
+    restore: impl FnOnce(&Path, Option<&[u8]>) -> io::Result<()>,
+) -> Result<(), RegenerateError> {
+    trust::retry_shared(|| std::fs::rename(cert.0, cert.1)).map_err(RegenerateError::Unchanged)?;
     let Err(error) = trust::retry_shared(|| std::fs::rename(key.0, key.1)) else {
         return Ok(());
     };
-    let restored = match previous_cert {
-        Some(bytes) => trust::write_verified(cert.1, bytes),
-        None => std::fs::remove_file(cert.1),
+    let Err(restore_error) = restore(cert.1, previous_cert) else {
+        return Err(RegenerateError::Unchanged(error));
     };
-    if let Err(restore_error) = restored {
-        tracing::error!(
-            path = %cert.1.display(),
-            error = %restore_error,
-            "証明書を元に戻せませんでした。次に用意するときに作り直します"
-        );
+    tracing::error!(
+        path = %cert.1.display(),
+        error = %restore_error,
+        "証明書を元に戻せませんでした。次に用意するときに作り直します"
+    );
+    Err(RegenerateError::Inconsistent {
+        source: error,
+        restore: restore_error,
+    })
+}
+
+/// 置き換えた証明書を元（無かったなら無い状態）に戻す。
+fn restore_certificate(path: &Path, previous: Option<&[u8]>) -> io::Result<()> {
+    match previous {
+        Some(bytes) => trust::write_verified(path, bytes),
+        None => std::fs::remove_file(path),
     }
-    Err(error)
 }
 
 /// 読み込んだ組を使えるか。使えなければ理由を返す。有効期間は見ない。
@@ -482,7 +564,8 @@ mod tests {
         // 新しい秘密鍵を書く場所をふさぐ。
         let blocked = dir.join(format!("{PRIVATE_KEY_PATH}.new"));
         std::fs::create_dir(&blocked).expect("ふさぐ");
-        regenerate_own_certificate(&dir, &identity()).expect_err("作れない");
+        let error = regenerate_own_certificate(&dir, &identity()).expect_err("作れない");
+        assert!(matches!(error, RegenerateError::Unchanged(_)), "{error:?}");
         assert_eq!(pair(&dir), files);
         std::fs::remove_dir(&blocked).expect("戻す");
 
@@ -491,7 +574,8 @@ mod tests {
         let aside = root.path().join("key.pem");
         std::fs::rename(&key_path, &aside).expect("秘密鍵をよける");
         std::fs::create_dir_all(key_path.join("occupied")).expect("置き換えられない秘密鍵");
-        regenerate_own_certificate(&dir, &identity()).expect_err("置き換えられない");
+        let error = regenerate_own_certificate(&dir, &identity()).expect_err("置き換えられない");
+        assert!(matches!(error, RegenerateError::Unchanged(_)), "{error:?}");
         std::fs::remove_dir_all(&key_path).expect("戻す");
         std::fs::rename(&aside, &key_path).expect("戻す");
         assert_eq!(pair(&dir), files, "証明書を元に戻す");
@@ -499,6 +583,37 @@ mod tests {
             prepare_own_certificate(&dir, &identity()).expect("元の組を使う"),
             first
         );
+    }
+
+    /// 証明書を元に戻せなければ区別して返し、次の用意で使える組を作り直す。
+    #[test]
+    fn failed_restore_is_reported_as_inconsistent() {
+        let root = tempfile::tempdir().expect("試験用ディレクトリ");
+        let dir = root.path().join("pki");
+        let first = prepare_own_certificate(&dir, &identity()).expect("初回に作る");
+        let (old_cert, _) = pair(&dir);
+        let key_path = dir.join(PRIVATE_KEY_PATH);
+        let aside = root.path().join("key.pem");
+        std::fs::rename(&key_path, &aside).expect("秘密鍵をよける");
+        std::fs::create_dir_all(key_path.join("occupied")).expect("置き換えられない秘密鍵");
+
+        let error =
+            install_new_pair_with(&dir, &identity(), |_, _| Err(io::Error::other("戻せない")))
+                .expect_err("置き換えられず、戻せない");
+        assert!(
+            matches!(&error, RegenerateError::Inconsistent { restore, .. }
+                if restore.to_string() == "戻せない"),
+            "{error:?}"
+        );
+        assert!(error.into_io().to_string().contains("戻せない"));
+
+        std::fs::remove_dir_all(&key_path).expect("戻す");
+        std::fs::rename(&aside, &key_path).expect("戻す");
+        assert_ne!(pair(&dir).0, old_cert, "新しい証明書が残っている");
+        let second = prepare_own_certificate(&dir, &identity()).expect("作り直す");
+        assert_ne!(second.thumbprint, first.thumbprint);
+        let (cert, key) = pair(&dir);
+        assert_eq!(check_existing(&cert, &key, &identity()), Ok(second));
     }
 
     /// 置き換えの途中（証明書だけが新しい）で落ちたら、次の用意で組を作り直す。

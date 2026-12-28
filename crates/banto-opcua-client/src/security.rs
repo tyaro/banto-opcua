@@ -183,7 +183,7 @@ pub(crate) fn select_endpoint(
 /// ここで通した証明書は、接続のときに async-opcua が改めて確かめる。SecureChannel を開く要求は
 /// `endpoint` の証明書の公開鍵で暗号化し、CreateSession の応答の証明書が `endpoint` のものと
 /// 違うか無ければ、利用者のトークンを送る ActivateSession の前に失敗する。自動再接続も同じ
-/// `endpoint` を使い、GetEndpoints をやり直さない。Sign で UserName の自動再接続は設定の検査で
+/// `endpoint` を使い、GetEndpoints をやり直さない。Sign の自動再接続は設定の検査で
 /// 断る（ADR-0009 の「自動再接続の制限」）。
 pub(crate) fn check_server_certificate(
     endpoint: &EndpointDescription,

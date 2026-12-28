@@ -295,7 +295,7 @@ mod swapped {
         let root = tempfile::tempdir().expect("試験用ディレクトリ");
         let (relay, (a, a_users), (b, b_users)) = relay_and_servers(root.path()).await;
         let (a_addr, b_addr) = (a.local_addr(), b.local_addr());
-        // Sign で UserName を使う接続は自動再接続にできない（ADR-0009 の「自動再接続の制限」）。
+        // Sign の接続は自動再接続にできない（ADR-0009 の「自動再接続の制限」）。
         let mode = MessageSecurityMode::SignAndEncrypt;
         relay.switch(Route::all(a_addr));
         let config = pinned_to(&a, &relay.endpoint, root.path(), mode).with_reconnect(

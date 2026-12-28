@@ -19,8 +19,8 @@ mod own;
 mod trust;
 
 pub use own::{
-    ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, prepare_own_certificate,
-    regenerate_own_certificate,
+    ApplicationIdentity, CERTIFICATE_PATH, PRIVATE_KEY_PATH, RegenerateError,
+    prepare_own_certificate, regenerate_own_certificate,
 };
 pub use trust::{TrustList, TrustState, TrustedCertificate};
 
