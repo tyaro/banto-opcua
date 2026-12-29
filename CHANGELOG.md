@@ -5,9 +5,14 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-29
+
+サーバーが利用者の照合で断ったとき、相手が送った文字をログに残さない（ADR-0009、banto-industrial#1017）。公開の API と、記録（`SecurityEvent`）の中身は変えていない。取り込む側は `tag = "v0.4.1"` を使う。
+
 ### 変更
 
 - サーバーが利用者の照合で断ったときの警告に、相手が送った利用者名を書かない（誤って入れたパスワードや API キーが残りうる）。代わりに SecurityPolicy と MessageSecurityMode を理由と一緒に書く。`UserRejection::Internal` の中身（利用する側の文）もログには書かない。
+- workspace の version を 0.4.1 にした。
 
 ## [0.4.0] - 2026-12-28
 
@@ -226,7 +231,8 @@ ADR-0004 の書き込みハンドラーに通す Write を含む。
 - 自由関数 `endpoint_url` を公開 API から外した。`ServerConfig::endpoint_url` を使う。
 - `RunningServer::namespace_index()` を追加。`Error::TagUpdate` の表示文言をタグ操作全般に合わせた。
 
-[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/tyaro/banto-opcua/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tyaro/banto-opcua/compare/v0.3.6...v0.4.0
 [0.3.6]: https://github.com/tyaro/banto-opcua/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/tyaro/banto-opcua/compare/v0.3.4...v0.3.5
