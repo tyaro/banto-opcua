@@ -93,7 +93,8 @@ pub enum SecurityEventKind {
     },
     /// 利用者の照合で断った。
     UserRejected {
-        /// 利用者名。
+        /// 相手が送ったままの、確かめていない名前。誤って入れた秘密が入りうるので、
+        /// そのまま画面やログに出さない。
         user_name: String,
         /// 断った理由。
         reason: UserRejection,
@@ -101,7 +102,8 @@ pub enum SecurityEventKind {
     /// UserName を受け付けないエンドポイント（照合の関数が無い、または SecurityPolicy
     /// `None`）へ UserName が来たので断った。
     UserNameNotAccepted {
-        /// 利用者名。
+        /// 相手が送ったままの、確かめていない名前。誤って入れた秘密が入りうるので、
+        /// そのまま画面やログに出さない。
         user_name: String,
     },
 }
@@ -216,7 +218,14 @@ impl AuthManager for Gatekeeper {
                 Ok(token)
             }
             Err(reason) => {
-                tracing::warn!(user_name, %reason, "OPC UA の利用者の照合で断りました");
+                // 利用者名は書かない。照合に通っていない名前は確かめていない文字で、
+                // 欄を間違えて入れたパスワードや API キーがログに残りうる。
+                tracing::warn!(
+                    security_policy = %core_policy(endpoint.security_policy()),
+                    security_mode = %core_mode(endpoint.message_security_mode()),
+                    %reason,
+                    "OPC UA の利用者の照合で断りました"
+                );
                 self.log.push(
                     endpoint,
                     SecurityEventKind::UserRejected { user_name, reason },
