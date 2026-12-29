@@ -7,7 +7,7 @@
 
 ### 変更
 
-- サーバーが利用者の照合で断ったときの警告に、相手が送った利用者名を書かない（誤って入れたパスワードや API キーが残りうる）。代わりに SecurityPolicy と MessageSecurityMode を理由と一緒に書く。
+- サーバーが利用者の照合で断ったときの警告に、相手が送った利用者名を書かない（誤って入れたパスワードや API キーが残りうる）。代わりに SecurityPolicy と MessageSecurityMode を理由と一緒に書く。`UserRejection::Internal` の中身（利用する側の文）もログには書かない。
 
 ## [0.4.0] - 2026-12-28
 

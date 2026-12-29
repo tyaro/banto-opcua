@@ -61,6 +61,9 @@ pub(crate) fn user_name_of(token: &UserToken) -> Option<&str> {
 }
 
 /// 受け付けた・断ったセッションの記録の 1 件。
+///
+/// `kind` は確かめていない利用者名や、利用する側の理由の文を含む。`Debug` や直列化で、
+/// 出来事を丸ごとログや画面へ出さないこと。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SecurityEvent {
@@ -75,6 +78,9 @@ pub struct SecurityEvent {
 }
 
 /// [`SecurityEvent`] の中身。
+///
+/// 確かめていない利用者名や、利用する側の理由の文を含む。`Debug` や直列化で、
+/// 出来事を丸ごとログや画面へ出さないこと。
 ///
 /// クライアントの証明書による拒否は、async-opcua が CreateSession の中で行い、ここには
 /// 現れない。信頼していない証明書は [`banto_opcua_pki::TrustList`] の拒否の一覧に、
@@ -223,7 +229,7 @@ impl AuthManager for Gatekeeper {
                 tracing::warn!(
                     security_policy = %core_policy(endpoint.security_policy()),
                     security_mode = %core_mode(endpoint.message_security_mode()),
-                    %reason,
+                    reason = log_reason(&reason),
                     "OPC UA の利用者の照合で断りました"
                 );
                 self.log.push(
@@ -260,6 +266,23 @@ impl AuthManager for Gatekeeper {
             });
         }
         policies
+    }
+}
+
+/// 照合で断った理由の、ログに書く文。固定の文だけを返す。
+/// [`UserRejection::Internal`] の中身は利用する側の自由な文で、利用者名やキーが
+/// 混ざりうるので書かない。
+fn log_reason(reason: &UserRejection) -> &'static str {
+    match reason {
+        UserRejection::UnknownUser => "利用者名が登録されていません",
+        UserRejection::WrongPassword => "パスワードが違います",
+        UserRejection::NotPermitted => "この利用者には接続を許していません",
+        UserRejection::TimedOut => "利用者の照合が時間切れになりました",
+        UserRejection::Internal(_) => {
+            "照合の処理が失敗しました。理由は記録（SecurityEvent）にあります"
+        }
+        // non_exhaustive: 増えた理由は、中身を確かめるまで書かない。
+        _ => "理由は記録（SecurityEvent）にあります",
     }
 }
 

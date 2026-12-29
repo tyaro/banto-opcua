@@ -50,6 +50,7 @@ Hub の OPC UA クライアントのドライバ（banto-industrial #678）も�
   クライアントへは区別せず `BadUserAccessDenied` で返し、サーバーの記録にだけ残す。
   ログには理由と SecurityPolicy・MessageSecurityMode を書き、利用者名は書かない
   （確かめていない文字で、誤って入れたパスワードや API キーが入りうる）。
+  `UserRejection::Internal` の中身も、利用する側の自由な文なのでログに書かない。
 - **`None` のエンドポイントでは UserName を受け付けない。** パスワードが平文になる。
   `None` を開くなら Anonymous を許すこと（許さないなら起動はエラー）。
 - **トラスト:** クライアントの証明書は `pki_dir` の信頼の一覧で判断する。初めて来た

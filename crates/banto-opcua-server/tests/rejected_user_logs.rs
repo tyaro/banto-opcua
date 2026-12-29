@@ -68,7 +68,16 @@ impl Subscriber for Collect {
         keep(attributes.metadata(), fields);
         span::Id::from_u64(self.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
-    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    // span を作った後に足した欄。
+    fn record(&self, _: &span::Id, values: &span::Record<'_>) {
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        LINES.lock().expect("行").push(Line {
+            level: Level::INFO,
+            target: "span の後からの欄".to_owned(),
+            fields: fields.0,
+        });
+    }
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
     fn event(&self, event: &Event<'_>) {
         let mut fields = Fields::default();
@@ -87,14 +96,40 @@ impl UserAuthenticator for RejectAll {
     }
 }
 
+/// 利用する側の理由の文に、受け取った名前とパスワードが混ざる場合。
+struct FailWithSecrets;
+
+impl UserAuthenticator for FailWithSecrets {
+    fn authenticate(&self, login: UserNameLogin) -> AuthenticateFuture {
+        Box::pin(async move {
+            Err(UserRejection::Internal(format!(
+                "照合できません: {} {}",
+                login.user_name,
+                login.password.expose()
+            )))
+        })
+    }
+}
+
 #[tokio::test]
 async fn refused_logins_do_not_log_the_user_name_or_password() {
     tracing::subscriber::set_global_default(Collect(AtomicU64::new(0))).expect("受け手を入れる");
+    refuse_once(Arc::new(RejectAll), &UserRejection::UnknownUser.to_string()).await;
+    refuse_once(
+        Arc::new(FailWithSecrets),
+        "照合の処理が失敗しました。理由は記録（SecurityEvent）にあります",
+    )
+    .await;
+}
+
+/// サーバーを起動して 1 回断らせ、その間のログを調べる。
+async fn refuse_once(authenticator: Arc<dyn UserAuthenticator>, reason: &str) {
+    LINES.lock().expect("行").clear();
     let server = OpcUaServer::start_with_handlers(
         ServerConfig::default()
             .with_port(0)
             .with_trust_all_client_certificates(true),
-        ServerHandlers::default().with_user_authenticator(Arc::new(RejectAll)),
+        ServerHandlers::default().with_user_authenticator(authenticator),
     )
     .await
     .expect("サーバーを起動する");
@@ -131,7 +166,7 @@ async fn refused_logins_do_not_log_the_user_name_or_password() {
     assert_eq!(line.level, Level::WARN);
     assert!(line.target.starts_with("banto_opcua_server"), "{line:?}");
     for expected in [
-        UserRejection::UnknownUser.to_string(),
+        reason.to_owned(),
         SecurityPolicy::Basic256Sha256.to_string(),
         MessageSecurityMode::SignAndEncrypt.to_string(),
     ] {
