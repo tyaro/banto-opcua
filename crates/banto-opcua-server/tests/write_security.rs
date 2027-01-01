@@ -159,7 +159,7 @@ impl Harness {
     }
 }
 
-/// 接続から切り離して持つセッション。どの接続の上でも有効にし直し、書ける。
+/// 接続から切り離して持つセッション。どの接続の上でも、有効にし直す要求と書く要求を送れる。
 struct LooseSession {
     created: CreateSessionResponse,
     nonce: ByteString,
@@ -208,7 +208,12 @@ impl LooseSession {
         }
     }
 
-    async fn activate(&mut self, connection: &Session, policy: UaPolicy) {
+    /// `connection` の上でセッションを有効にする要求を送る。
+    async fn request_activation(
+        &self,
+        connection: &Session,
+        policy: UaPolicy,
+    ) -> Result<ResponseMessage, opcua::types::Error> {
         let request = ActivateSessionRequest {
             request_header: header(connection, &self.created.authentication_token),
             client_signature: create_signature_data(
@@ -223,24 +228,45 @@ impl LooseSession {
             }),
             ..Default::default()
         };
-        let response = connection.channel().send(request, TIMEOUT).await;
+        connection.channel().send(request, TIMEOUT).await
+    }
+
+    async fn activate(&mut self, connection: &Session, policy: UaPolicy) {
+        let response = self.request_activation(connection, policy).await;
         let Ok(ResponseMessage::ActivateSession(activated)) = response else {
             panic!("ActivateSession に失敗: {response:?}");
         };
         self.nonce = activated.server_nonce.clone();
     }
 
-    async fn write(&self, harness: &Harness, connection: &Session) {
+    /// `connection` の上で、このセッションの書く要求を送る。
+    async fn request_write(
+        &self,
+        harness: &Harness,
+        connection: &Session,
+    ) -> Result<ResponseMessage, opcua::types::Error> {
         let request = UaWriteRequest {
             request_header: header(connection, &self.created.authentication_token),
             nodes_to_write: Some(vec![harness.write_value()]),
         };
-        let response = connection.channel().send(request, TIMEOUT).await;
+        connection.channel().send(request, TIMEOUT).await
+    }
+
+    async fn write(&self, harness: &Harness, connection: &Session) {
+        let response = self.request_write(harness, connection).await;
         let Ok(ResponseMessage::Write(written)) = response else {
             panic!("Write に失敗: {response:?}");
         };
         assert_eq!(written.results, Some(vec![StatusCode::Good]));
     }
+}
+
+/// サービスの要求が断られたことを確かめ、その理由を返す。
+fn refusal(response: Result<ResponseMessage, opcua::types::Error>) -> StatusCode {
+    let Ok(ResponseMessage::ServiceFault(fault)) = response else {
+        panic!("断られていない: {response:?}");
+    };
+    fault.response_header.service_result
 }
 
 fn header(connection: &Session, token: &NodeId) -> RequestHeader {
@@ -300,7 +326,7 @@ async fn writes_carry_the_security_of_the_connection() {
     harness.server.shutdown().await.expect("停止する");
 }
 
-/// セッションを別の接続へ移すと、2 組は別々の値になり、証明書は返さない。
+/// セッションを同じ証明書の別の接続へ移すと、2 組は別々の値になり、証明書は返さない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_moved_session_keeps_both_connections_apart() {
     let mut harness = Harness::start().await;
@@ -347,43 +373,46 @@ async fn a_session_needs_the_certificate_of_its_connection() {
     harness.switch_certificate();
 
     let response = LooseSession::request(&harness, &connection).await;
-    let Ok(ResponseMessage::ServiceFault(fault)) = response else {
-        panic!("断られていない: {response:?}");
-    };
-    assert_eq!(
-        fault.response_header.service_result,
-        StatusCode::BadSecurityChecksFailed
-    );
+    assert_eq!(refusal(response), StatusCode::BadSecurityChecksFailed);
     assert!(harness.writes.try_recv().is_err(), "ハンドラーに届かない");
 
     connection.disconnect().await.expect("切断する");
     harness.server.shutdown().await.expect("停止する");
 }
 
-/// 別の証明書の接続から届いた書き込みは、許可用の証明書を返さない。
+/// 別の証明書の接続と平文の接続へは、セッションを移せず、書き込みも届かない。元の接続では
+/// 今までどおり書ける。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_from_a_connection_with_another_certificate_has_no_certificate() {
+async fn a_session_cannot_move_to_a_connection_without_its_certificate() {
     const POLICY: UaPolicy = UaPolicy::Basic256Sha256;
     let mut harness = Harness::start().await;
     let first = harness.connect(POLICY, UaMode::SignAndEncrypt).await;
-    let first_security = harness.protected(SecurityPolicy::Basic256Sha256, SignAndEncrypt);
+    let security = harness.protected(SecurityPolicy::Basic256Sha256, SignAndEncrypt);
     let mut session = LooseSession::create(&harness, &first).await;
     session.activate(&first, POLICY).await;
 
     harness.switch_certificate();
-    let second = harness.connect(POLICY, UaMode::SignAndEncrypt).await;
-    let second_security = harness.protected(SecurityPolicy::Basic256Sha256, SignAndEncrypt);
-    session.activate(&second, POLICY).await;
-    session.write(&harness, &second).await;
+    let another = harness.connect(POLICY, UaMode::SignAndEncrypt).await;
+    let plain = harness.connect(UaPolicy::None, UaMode::None).await;
+    for (connection, policy) in [(&another, POLICY), (&plain, UaPolicy::None)] {
+        let response = session.request_activation(connection, policy).await;
+        assert_eq!(
+            refusal(response),
+            StatusCode::BadSecurityChecksFailed,
+            "{policy:?}"
+        );
+        refusal(session.request_write(&harness, connection).await);
+        assert!(harness.writes.try_recv().is_err(), "ハンドラーに届かない");
 
-    let security = harness.recorded();
-    assert_eq!(
-        (&security.request, &security.session),
-        (&second_security, &first_security)
-    );
-    assert_eq!(security.encrypted_client_certificate(), None);
+        session.write(&harness, &first).await;
+        let recorded = harness.recorded();
+        assert_eq!(
+            (&recorded.request, &recorded.session),
+            (&security, &security)
+        );
+    }
 
-    for connection in [first, second] {
+    for connection in [first, another, plain] {
         connection.disconnect().await.expect("切断する");
     }
     harness.server.shutdown().await.expect("停止する");

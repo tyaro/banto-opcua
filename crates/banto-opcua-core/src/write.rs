@@ -25,16 +25,17 @@ pub enum WritePrincipal {
 /// 書き込みの相手について、サーバーが**確かめた値**。自己申告の [`WriteClient`] とは違い、
 /// 書いてよい相手かの判断に使える。
 ///
-/// セッションは、作った後で別の接続へ移せる。そこで、要求が届いた接続と、セッションを
-/// 作ったときの接続を別々に持つ。判断には両方が要るので、
-/// [`Self::encrypted_client_certificate`] を使う。
+/// セッションは、作った後で、同じ証明書の別の接続へ移せる。SecurityPolicy と
+/// MessageSecurityMode は変わりうるので、要求が届いた接続と、セッションを作ったときの
+/// 接続を別々に持つ。判断には両方が要るので、[`Self::encrypted_client_certificate`] を使う。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct WriteSecurity {
     /// この Write の要求が届いた接続。
     pub request: ConnectionSecurity,
-    /// セッションを作ったときの接続。暗号化や署名をする接続では、セッションを作る要求の
-    /// 証明書が、その接続の証明書と同じことは、基盤の async-opcua の fork が確かめる。
+    /// セッションを作ったときの接続。暗号化や署名をする接続で作ったセッションは、作る要求の
+    /// 証明書がその接続の証明書と同じことと、移す先の接続の証明書も同じことを、基盤の
+    /// async-opcua の fork が確かめる。
     pub session: ConnectionSecurity,
 }
 

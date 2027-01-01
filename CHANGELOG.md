@@ -20,7 +20,10 @@
 - **互換でない変更:** `UserAuthenticator::authenticate` の future（`AuthenticateFuture`）の成功の値を `()` から `AcceptedUser` にした。識別子を付けないなら `Ok(AcceptedUser::new())` を返す。
 - **互換でない変更:** `WritePrincipal::User(String)` を `WritePrincipal::User { name, id }` にした。
 - **互換でない変更:** `WriteRequest::new` の最後に引数 `security: WriteSecurity` を足した。
-- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（`eb774eb`、[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移した（ADR-0001）。
+- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移し、さらに次の 3 つの変更を足した fork（`8eb1fdd`、fork PR #6）へ移した（ADR-0001、ADR-0004）。
+- 暗号化や署名をする接続で作ったセッションは、作ったときと同じ証明書の接続へだけ移せる。違う証明書の接続と平文の接続では、有効にする要求を `BadSecurityChecksFailed` で断る。SecurityPolicy と MessageSecurityMode は移した先で変わりうる。接続（SecureChannel）の更新では SecurityPolicy・MessageSecurityMode・証明書を変えられず、1 本の TCP 接続で SecureChannel を開けるのは 1 回だけになる。どちらも断って接続を閉じる。
+- 接続を開く・閉じる要求は 1 つの塊（chunk）だけを受け、途中や中断の塊なら接続を閉じる。開くときの SecurityPolicy と MessageSecurityMode の食い違い（片方だけが `None`）は `BadSecurityModeRejected` で断る。
+- 接続を開く・更新する要求と、セッションを作る・有効にする要求を、相手の送った内容を理由に断ったとき、async-opcua の記録は error でなく debug になる。利用者の照合で断ったときの banto-opcua の警告は変わらない。
 
 ## [0.4.1] - 2026-12-29
 
