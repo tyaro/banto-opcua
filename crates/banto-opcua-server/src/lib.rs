@@ -46,13 +46,13 @@ pub use write::{WriteFuture, WriteHandler};
 pub mod model {
     #[doc(inline)]
     pub use banto_opcua_core::{
-        AccessLevel, CertificateInfo, CertificateSha256, DataType, EngineeringUnits, EuRange,
-        Identifier, MAX_STRING_BYTES, MappedReading, MappedValue, MessageSecurityMode,
-        MetadataError, MetadataShape, NodeClass, NodeId, Password, Quality, SampleTimestamps,
-        SecurityPolicy, StatusCode, TagMetadata, TagType, TwoStateLabels,
-        UNECE_UNITS_NAMESPACE_URI, UserNameLogin, UserRejection, ValueScaling, VariableNode,
-        VariableType, WriteClient, WritePrincipal, WriteRejection, WriteRequest, publish_data_type,
-        status_code_for_write_rejection,
+        AcceptedUser, AccessLevel, CertificateInfo, CertificateSha256, ConnectionSecurity,
+        DataType, EngineeringUnits, EuRange, Identifier, MAX_STRING_BYTES, MappedReading,
+        MappedValue, MessageSecurityMode, MetadataError, MetadataShape, NodeClass, NodeId,
+        Password, Quality, SampleTimestamps, SecurityPolicy, StatusCode, TagMetadata, TagType,
+        TwoStateLabels, UNECE_UNITS_NAMESPACE_URI, UserNameLogin, UserRejection, ValueScaling,
+        VariableNode, VariableType, WriteClient, WritePrincipal, WriteRejection, WriteRequest,
+        WriteSecurity, publish_data_type, status_code_for_write_rejection,
     };
 }
 
@@ -89,6 +89,7 @@ mod tests {
             Core::BAD_COMMUNICATION_ERROR.code(),
             Ua::BadCommunicationError.bits()
         );
+        assert_eq!(Core::BAD_TIMEOUT.code(), Ua::BadTimeout.bits());
         assert_eq!(Core::BAD_INTERNAL_ERROR.code(), Ua::BadInternalError.bits());
         assert_eq!(Core::BAD_NOT_SUPPORTED.code(), Ua::BadNotSupported.bits());
         assert_eq!(

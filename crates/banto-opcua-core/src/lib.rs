@@ -30,8 +30,8 @@ pub use node::{AccessLevel, Identifier, NodeClass, NodeId, VariableNode};
 pub use quality::{Quality, StatusCode, status_code_for_quality};
 pub use scalar::{NotPublishable, ScalarType, ScalarValue};
 pub use security::{
-    CertificateInfo, CertificateSha256, CertificateSha256Error, MessageSecurityMode, Password,
-    SecurityPolicy, UserNameLogin, UserRejection, UserTokenType,
+    AcceptedUser, CertificateInfo, CertificateSha256, CertificateSha256Error, ConnectionSecurity,
+    MessageSecurityMode, Password, SecurityPolicy, UserNameLogin, UserRejection, UserTokenType,
 };
 pub use time::{
     SampleTimestamps, UNIX_EPOCH_TICKS, opcua_ticks_from_system_time, system_time_from_opcua_ticks,
@@ -41,5 +41,6 @@ pub use value::{
     map_current_value, map_typed_value, publish_data_type,
 };
 pub use write::{
-    WriteClient, WritePrincipal, WriteRejection, WriteRequest, status_code_for_write_rejection,
+    WriteClient, WritePrincipal, WriteRejection, WriteRequest, WriteSecurity,
+    status_code_for_write_rejection,
 };

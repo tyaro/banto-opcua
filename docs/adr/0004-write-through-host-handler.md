@@ -1,7 +1,7 @@
 # ADR-0004: OPC UA の Write を利用者が渡す書き込みハンドラーに通す
 
 - 状態: Accepted
-- 日付: 2026-10-17
+- 日付: 2026-10-17（2027-01-01 追記）
 - 関連: [conventions.md §2](../conventions.md#2-書き込みは利用者の書き込み経路を通す)、[ADR-0001](0001-async-opcua-base.md)、[ADR-0002](0002-dynamic-reading-boundary.md)、[#25](https://github.com/tyaro/banto-opcua/issues/25)、[banto-industrial #653](https://github.com/tyaro/banto-industrial/issues/653)、[banto-industrial #201](https://github.com/tyaro/banto-industrial/issues/201)
 
 ## コンテキスト
@@ -242,3 +242,48 @@ Part 4 の使い分けに合わせるため。
 - 書き込みの経路を足したので、相互接続テスト（Python asyncua）に Write を
   加える。asyncua は SourceTimestamp を付けて送るので、時刻を捨てる上の規則で
   そのまま通る。UaExpert の手動確認にも書き込みを加える。
+
+## 追記（2027-01-01）: 相手の確かめ、識別子、結果不明、書けないタグの受け渡し
+
+上の決定のうち「匿名でも書ける」は、利用する側（banto-hub）の 2026-12-28 の決定で、
+「信頼した相手の SignAndEncrypt の接続からだけ書ける」に改まった
+（[banto-industrial #653](https://github.com/tyaro/banto-industrial/issues/653)）。その判定は
+利用する側のハンドラーが行い、サーバーは今までどおり主体や接続の種類で書き込みを止めない。
+そのために、ハンドラーとの契約を次のとおり広げる。互換でない変更を含む。
+
+- **確かめた値を渡す。** `WriteRequest::security`（`WriteSecurity`）に、要求が届いた接続と、
+  セッションを作ったときの接続の、SecurityPolicy・MessageSecurityMode・クライアントの証明書を
+  別々に載せる。セッションは作った後で別の接続へ移せるので、片方だけでは足りない。
+  `WriteClient` はクライアントの自己申告のままで、型を分けて取り違えを防ぐ。
+  - 扱わない SecurityPolicy、読めない証明書、接続が分からない要求は、平文の接続と同じ値
+    （`ConnectionSecurity::UNPROTECTED`）にする。3 つがそろわない組は作れない。
+  - 両方が SignAndEncrypt で証明書の SHA-256 が同じときだけ証明書を返す
+    `WriteSecurity::encrypted_client_certificate` を置き、利用する側で判定を組み立てさせない。
+    その証明書を今も信頼し、書き込みを許しているかは、利用する側が確かめる。
+  - 証明書の要約は信頼の一覧と同じ関数で作るので、拇印と SHA-256 は一覧の値と一致する。
+    Write の要求ごとに 1 回だけ作る。
+- **照合が付けた識別子を運ぶ。** `UserAuthenticator` は `AcceptedUser` を返し、付けた識別子が
+  `WritePrincipal::User { name, id }` に載る。利用する側が名前から引き直すと、その間に
+  名前の指す相手が変わりうる。async-opcua は利用者を文字列 1 本で運ぶので、識別子が無ければ
+  `user:<名前>`、あれば `user-id:<識別子のバイト数>:<識別子><名前>` にする。名前と識別子に
+  どんな文字が入っても、互いにも Anonymous とも取り違えない。同じ名前でも識別子が違えば、
+  async-opcua からは別の利用者に見える。
+- **結果が分からないことを返せるようにする。** `WriteRejection::OutcomeUnknown` を足し、
+  `BadTimeout` にする。上の「実行」と案F で `BadTimeout` を退けたのは、サーバーが自分で上限を
+  設けて、書き込みが続いているのに返すことだった。それは変えず、サーバーは今も待つ上限を
+  設けない。今回は、ハンドラーが「送った後で結果が分からない」と言ったときだけ返す。確かな
+  失敗（`BadCommunicationError`）と混ぜると、届いたかもしれない書き込みを失敗と読ませてしまう。
+  機器へ届いているかもしれないので、クライアントは自動で送り直さないこと。
+- **書けないタグへの Write も渡せるようにする。** `ServerConfig::forward_non_writable_writes` を
+  選ぶと、書き込み不可の動的タグへの Write もハンドラーへ渡す。AccessLevel と
+  UserAccessLevel は表示だけになり、書けるかはハンドラーが毎回決める。表示の更新の遅れに
+  結果が左右されず、断ったことを利用する側で記録できる。既定は今までどおり、渡さずに
+  `BadNotWritable` で断る。サンプルタグ・Value 以外の属性・変数でないノード・タグの
+  プロパティは、選んでも渡さない。型・範囲・IndexRange・StatusCode の検査と同時実行数の
+  上限も変わらない。
+
+StatusCode の表への追加:
+
+| 拒否の理由 | StatusCode | Hub の例 |
+| --- | --- | --- |
+| 送った後、結果が分からない | `BadTimeout` | 書き込みの応答の時間切れ |

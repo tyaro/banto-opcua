@@ -27,9 +27,7 @@ use opcua::{
 };
 use tokio::sync::Semaphore;
 
-use banto_opcua_core::{
-    MappedValue, WriteClient, WritePrincipal, WriteRequest, status_code_for_write_rejection,
-};
+use banto_opcua_core::{MappedValue, WriteClient, WriteRequest, status_code_for_write_rejection};
 
 use crate::{WriteHandler, reading, security};
 
@@ -65,17 +63,23 @@ pub struct MonitoredItemCounts {
     pub live: u64,
 }
 
-/// 書き込みの経路。ハンドラーと、同時に走るハンドラーの数の上限。
+/// 書き込みの経路。ハンドラーと、同時に走るハンドラーの数の上限、書けないタグも渡すか。
 pub(crate) struct WritePath {
     pub handler: Arc<dyn WriteHandler>,
     pub permits: Arc<Semaphore>,
+    pub forward_non_writable: bool,
 }
 
 impl WritePath {
-    pub fn new(handler: Arc<dyn WriteHandler>, max_concurrent: NonZeroUsize) -> Self {
+    pub fn new(
+        handler: Arc<dyn WriteHandler>,
+        max_concurrent: NonZeroUsize,
+        forward_non_writable: bool,
+    ) -> Self {
         Self {
             handler,
             permits: Arc::new(Semaphore::new(max_concurrent.get())),
+            forward_non_writable,
         }
     }
 }
@@ -241,6 +245,9 @@ impl InMemoryNodeManagerImpl for TagNodeManagerImpl {
             return Ok(());
         };
         let client = write_client(context);
+        let security = security::write_security(context);
+        // 主体は Anonymous か、照合を通した UserName だけ（ADR-0009）。
+        let principal = security::principal_of(&context.token);
         for node in nodes_to_write.iter_mut() {
             // CloseSession の後は残りを始めない。TCP だけが切れたときは、fork が
             // サービスの呼び出しごと中止する（ADR-0004）。
@@ -249,15 +256,26 @@ impl InMemoryNodeManagerImpl for TagNodeManagerImpl {
                 continue;
             }
             // 検査はロックの中で終え、ハンドラーを待つ間はロックを持たない。
-            let checked = check_write(context, &address_space.read(), &self.tags.read(), node);
+            let checked = check_write(
+                context,
+                &address_space.read(),
+                &self.tags.read(),
+                node,
+                write.forward_non_writable,
+            )
+            .and_then(|checked| {
+                let principal = principal.clone().ok_or(StatusCode::BadUserAccessDenied)?;
+                Ok((checked, principal))
+            });
             let request = match checked {
-                Ok((name, value)) => WriteRequest::new(
+                Ok(((name, value), principal)) => WriteRequest::new(
                     name.connection,
                     name.group,
                     name.tag,
                     value,
-                    principal_of(context),
+                    principal,
                     client.clone(),
+                    security.clone(),
                 ),
                 Err(status) => {
                     node.set_status(status);
@@ -288,13 +306,6 @@ impl InMemoryNodeManagerImpl for TagNodeManagerImpl {
     }
 }
 
-fn principal_of(context: &RequestContext) -> WritePrincipal {
-    match security::user_name_of(&context.token) {
-        Some(user_name) => WritePrincipal::User(user_name.to_owned()),
-        None => WritePrincipal::Anonymous,
-    }
-}
-
 fn write_client(context: &RequestContext) -> WriteClient {
     let session = context.session.read();
     let application = session.application_description();
@@ -307,12 +318,14 @@ fn write_client(context: &RequestContext) -> WriteClient {
     )
 }
 
-/// ADR-0004 の「サーバーが返すもの」の検査。
+/// ADR-0004 の「サーバーが返すもの」の検査。`forward_non_writable` なら、動的タグの
+/// AccessLevel と UserAccessLevel は見ない（書けるかはハンドラーが決める）。
 fn check_write(
     context: &RequestContext,
     space: &AddressSpace,
     tags: &HashMap<NodeId, TagName>,
     node: &WriteNode,
+    forward_non_writable: bool,
 ) -> Result<(TagName, MappedValue), StatusCode> {
     let request = node.value();
     let found = space
@@ -321,16 +334,20 @@ fn check_write(
     let NodeType::Variable(variable) = found else {
         return Err(StatusCode::BadNotWritable);
     };
-    if request.attribute_id != AttributeId::Value
-        || !variable.access_level().contains(AccessLevel::CURRENT_WRITE)
-    {
+    if request.attribute_id != AttributeId::Value {
         return Err(StatusCode::BadNotWritable);
     }
-    // 主体は Anonymous か、照合を通した UserName だけ（ADR-0009）。
-    if (!context.token.is_anonymous() && security::user_name_of(&context.token).is_none())
-        || !user_access_level(context, found).contains(AccessLevel::CURRENT_WRITE)
-    {
-        return Err(StatusCode::BadUserAccessDenied);
+    // 外部名を持つのは動的タグだけ。サンプルタグとタグのプロパティはここで断る。
+    let name = tags
+        .get(&request.node_id)
+        .ok_or(StatusCode::BadNotWritable)?;
+    if !forward_non_writable {
+        if !variable.access_level().contains(AccessLevel::CURRENT_WRITE) {
+            return Err(StatusCode::BadNotWritable);
+        }
+        if !user_access_level(context, found).contains(AccessLevel::CURRENT_WRITE) {
+            return Err(StatusCode::BadUserAccessDenied);
+        }
     }
     if request.index_range != NumericRange::None {
         return Err(StatusCode::BadIndexRangeNoData);
@@ -348,12 +365,7 @@ fn check_write(
     if !value.is_publishable_as(value.data_type()) {
         return Err(StatusCode::BadOutOfRange);
     }
-    // 書き込み可にできるのは動的タグだけなので、ここで外部名が無いのは同期のずれ。
-    let name = tags
-        .get(&request.node_id)
-        .cloned()
-        .ok_or(StatusCode::BadNotWritable)?;
-    Ok((name, value))
+    Ok((name.clone(), value))
 }
 
 /// Write の Variant を core の値へ写す。公開する型に無い Variant と null の String は `None`。

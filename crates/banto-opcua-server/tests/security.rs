@@ -16,18 +16,22 @@ use banto_opcua_client::{
 use banto_opcua_server::{
     AuthenticateFuture, OpcUaServer, RunningServer, SecurityEventKind, ServerConfig,
     ServerHandlers, UserAuthenticator, WriteFuture, WriteHandler,
-    model::{MappedValue, UserNameLogin, UserRejection, WritePrincipal, WriteRequest},
+    model::{
+        AcceptedUser, MappedValue, UserNameLogin, UserRejection, WritePrincipal, WriteRequest,
+    },
 };
 use tokio::sync::mpsc;
 
-/// `operator` / `secret` だけを通す。
+/// `operator` を、パスワードごとに違う識別子（`secret` は識別子なし）で通す。
 struct Users;
 
 impl UserAuthenticator for Users {
     fn authenticate(&self, login: UserNameLogin) -> AuthenticateFuture {
         Box::pin(async move {
             match (login.user_name.as_str(), login.password.expose()) {
-                ("operator", "secret") => Ok(()),
+                ("operator", "secret") => Ok(AcceptedUser::new()),
+                ("operator", "key-7") => Ok(AcceptedUser::new().with_id("7")),
+                ("operator", "key-12") => Ok(AcceptedUser::new().with_id("12")),
                 ("operator", _) => Err(UserRejection::WrongPassword),
                 _ => Err(UserRejection::UnknownUser),
             }
@@ -377,10 +381,34 @@ async fn user_names_are_checked_by_the_host() {
             assert!(statuses[0].is_good(), "{statuses:?}");
             assert_eq!(
                 received.recv().await.expect("主体"),
-                WritePrincipal::User("operator".to_owned())
+                WritePrincipal::User {
+                    name: "operator".to_owned(),
+                    id: None,
+                }
             );
             client.disconnect().await.expect("切断する");
         }
+    }
+    // 同じ名前でも、照合が付けた識別子が主体に載る。
+    for (password, id) in [("key-7", "7"), ("key-12", "12")] {
+        let client = OpcUaClient::connect_with(config.clone().with_user_name("operator", password))
+            .await
+            .expect("接続する");
+        let address: NodeAddress = "nsu=urn:banto:opcua:tags;s=PLC2.Cell1.Setpoint"
+            .parse()
+            .expect("NodeAddress");
+        client
+            .write_batch(&[(address, ScalarValue::Double(1.5))])
+            .await
+            .expect("書く");
+        assert_eq!(
+            received.recv().await.expect("主体"),
+            WritePrincipal::User {
+                name: "operator".to_owned(),
+                id: Some(id.to_owned()),
+            }
+        );
+        client.disconnect().await.expect("切断する");
     }
     let event = server.security_events().pop().expect("記録がある");
     assert_eq!(
@@ -389,7 +417,7 @@ async fn user_names_are_checked_by_the_host() {
             user_name: "operator".to_owned()
         }
     );
-    assert_eq!(event.security_policy, SecurityPolicy::Aes256Sha256RsaPss);
+    assert_eq!(event.security_policy, SecurityPolicy::Basic256Sha256);
     assert_eq!(event.security_mode, MessageSecurityMode::SignAndEncrypt);
     server.shutdown().await.expect("停止する");
 }

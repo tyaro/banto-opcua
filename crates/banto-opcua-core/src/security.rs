@@ -168,6 +168,31 @@ impl UserNameLogin {
     }
 }
 
+/// 利用者の照合が通した利用者。照合の関数が返す。
+///
+/// 付けた識別子は、その利用者の書き込みの主体
+/// （[`WritePrincipal::User`](crate::WritePrincipal::User)）にそのまま載る。
+/// 識別子が要らなければ [`AcceptedUser::new`] だけでよい。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub struct AcceptedUser {
+    /// 利用する側で利用者を指す識別子（API キーの番号など）。どんな文字列でもよい。
+    pub id: Option<String>,
+}
+
+impl AcceptedUser {
+    /// 識別子を付けずに通す。
+    pub const fn new() -> Self {
+        Self { id: None }
+    }
+
+    /// 識別子を付ける。
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+}
+
 /// 利用者の照合が断った理由。クライアントへは区別せずに
 /// `BadUserAccessDenied` を返し、理由はサーバーの記録（セキュリティの出来事）にだけ残す。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -312,6 +337,68 @@ impl CertificateInfo {
     }
 }
 
+/// 1 本の接続（SecureChannel）の暗号化の種類と、相手が秘密鍵を持つと示した証明書。
+///
+/// 「守られている」と見える値は、3 つがそろった組だけにする。SecurityPolicy か
+/// MessageSecurityMode が `None`、証明書が無い、または証明書に SHA-256 が無いときは、
+/// どれも平文の接続（[`ConnectionSecurity::UNPROTECTED`]）と同じ値になる。
+///
+/// 証明書があっても、いま信頼の一覧にあるとは限らない。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectionSecurity(Option<Protected>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Protected {
+    policy: SecurityPolicy,
+    mode: MessageSecurityMode,
+    certificate: CertificateInfo,
+}
+
+impl ConnectionSecurity {
+    /// 平文の接続。種類が分からない接続もこれにする。
+    pub const UNPROTECTED: Self = Self(None);
+
+    /// 組を作る。欠けたものがあれば [`Self::UNPROTECTED`] になる。
+    pub fn new(
+        policy: SecurityPolicy,
+        mode: MessageSecurityMode,
+        client_certificate: Option<CertificateInfo>,
+    ) -> Self {
+        Self(
+            client_certificate
+                .filter(|certificate| {
+                    policy != SecurityPolicy::None
+                        && mode != MessageSecurityMode::None
+                        && certificate.sha256.is_some()
+                })
+                .map(|certificate| Protected {
+                    policy,
+                    mode,
+                    certificate,
+                }),
+        )
+    }
+
+    /// SecurityPolicy。
+    pub fn security_policy(&self) -> SecurityPolicy {
+        self.0
+            .as_ref()
+            .map_or(SecurityPolicy::None, |protected| protected.policy)
+    }
+
+    /// MessageSecurityMode。
+    pub fn security_mode(&self) -> MessageSecurityMode {
+        self.0
+            .as_ref()
+            .map_or(MessageSecurityMode::None, |protected| protected.mode)
+    }
+
+    /// クライアントの証明書。平文なら `None`。あれば `sha256` を必ず含む。
+    pub fn client_certificate(&self) -> Option<&CertificateInfo> {
+        self.0.as_ref().map(|protected| &protected.certificate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -379,6 +466,39 @@ mod tests {
         ] {
             assert_eq!(text.parse::<CertificateSha256>(), Err(error), "{text}");
         }
+    }
+
+    #[test]
+    fn incomplete_connection_security_is_unprotected() {
+        let bare = CertificateInfo::new("AB", "CN=x", None, None);
+        let full = bare.clone().with_sha256(CertificateSha256::new([1; 32]));
+        for policy in [SecurityPolicy::None]
+            .into_iter()
+            .chain(SecurityPolicy::SECURE)
+        {
+            for mode in [MessageSecurityMode::None]
+                .into_iter()
+                .chain(MessageSecurityMode::SECURE)
+            {
+                for certificate in [None, Some(bare.clone()), Some(full.clone())] {
+                    let complete = policy != SecurityPolicy::None
+                        && mode != MessageSecurityMode::None
+                        && certificate.as_ref() == Some(&full);
+                    let security = ConnectionSecurity::new(policy, mode, certificate);
+                    if complete {
+                        assert_eq!(security.security_policy(), policy);
+                        assert_eq!(security.security_mode(), mode);
+                        assert_eq!(security.client_certificate(), Some(&full));
+                    } else {
+                        assert_eq!(security, ConnectionSecurity::UNPROTECTED);
+                    }
+                }
+            }
+        }
+        let plain = ConnectionSecurity::UNPROTECTED;
+        assert_eq!(plain.security_policy(), SecurityPolicy::None);
+        assert_eq!(plain.security_mode(), MessageSecurityMode::None);
+        assert_eq!(plain.client_certificate(), None);
     }
 
     #[test]

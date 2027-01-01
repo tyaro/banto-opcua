@@ -47,6 +47,8 @@ impl StatusCode {
     pub const BAD_COMMUNICATION_ERROR: Self = Self(0x8005_0000);
     /// `BadInternalError`（0x80020000）。内部エラー。
     pub const BAD_INTERNAL_ERROR: Self = Self(0x8002_0000);
+    /// `BadTimeout`（0x800A0000）。機器へ送った後、結果が分からない。
+    pub const BAD_TIMEOUT: Self = Self(0x800A_0000);
     /// `BadUnknownResponse`（0x80090000）。応答の結果の数が合わない、または想定外の応答。
     pub const BAD_UNKNOWN_RESPONSE: Self = Self(0x8009_0000);
     /// `BadConnectionClosed`（0x80AE0000）。要求の後に接続が閉じた、または張り直された。

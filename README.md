@@ -83,12 +83,14 @@ banto-opcua は資格情報を持たない。クライアントの証明書は `
 タグは書き込み不可で登録され、`RunningServer::set_tag_writable` で書き込み可にした
 タグだけ AccessLevel に CurrentWrite が付く。サーバーは型・StatusCode・IndexRange・
 同時実行数を先に検査し、通ったノードだけを `WriteRequest`（外部名、値、主体、
-接続元の情報）としてハンドラーへ渡す。ハンドラーの `WriteRejection` は ADR-0004 の
+接続元の自己申告の情報、確かめた接続の暗号化の種類と証明書）としてハンドラーへ渡す。
+書き込み不可のタグへの Write は渡さずに断る
+（`ServerConfig::with_forward_non_writable_writes(true)` で渡せる）。ハンドラーの `WriteRejection` は ADR-0004 の
 表どおりの StatusCode になる。Write ではノードの値を書き換えず、機器から戻った値は
 `update_tag_reading` で反映する。1 回の Write のノード数（既定 10）と同時に走る
 ハンドラーの数（既定 8）は `ServerConfig::with_max_nodes_per_write` /
 `with_max_concurrent_writes` で変えられる。UserName のセッションの書き込みは、主体が
-`WritePrincipal::User(利用者名)` になる。ハンドラーを渡し、Anonymous を許したまま
+`WritePrincipal::User`（利用者名と、照合の関数が付けた識別子）になる。ハンドラーを渡し、Anonymous を許したまま
 ループバック以外へ公開すると、警告ログを出す。Hub 側の結合は
 [banto-industrial #653](https://github.com/tyaro/banto-industrial/issues/653)。
 

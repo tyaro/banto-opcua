@@ -18,8 +18,8 @@ use banto_opcua_server::{
     AuthenticateFuture, OpcUaServer, ServerConfig, ServerHandlers, TagReading, UserAuthenticator,
     WriteFuture, WriteHandler,
     model::{
-        MappedValue, Quality, SampleTimestamps, UserNameLogin, UserRejection, WritePrincipal,
-        WriteRejection, WriteRequest,
+        AcceptedUser, MappedValue, Quality, SampleTimestamps, UserNameLogin, UserRejection,
+        WritePrincipal, WriteRejection, WriteRequest,
     },
 };
 
@@ -33,7 +33,7 @@ impl UserAuthenticator for Users {
     fn authenticate(&self, login: UserNameLogin) -> AuthenticateFuture {
         Box::pin(async move {
             match (login.user_name.as_str(), login.password.expose()) {
-                ("operator", "secret") => Ok(()),
+                ("operator", "secret") => Ok(AcceptedUser::new()),
                 ("operator", _) => Err(UserRejection::WrongPassword),
                 _ => Err(UserRejection::UnknownUser),
             }
@@ -56,7 +56,7 @@ impl WriteHandler for Recorder {
             let value = request.value.to_string();
             let principal = match &request.principal {
                 WritePrincipal::Anonymous => "anonymous".to_owned(),
-                WritePrincipal::User(name) => format!("user:{name}"),
+                WritePrincipal::User { name, .. } => format!("user:{name}"),
                 _ => "other".to_owned(),
             };
             let line = format!(
