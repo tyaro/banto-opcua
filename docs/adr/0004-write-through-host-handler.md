@@ -253,9 +253,14 @@ Part 4 の使い分けに合わせるため。
 
 - **確かめた値を渡す。** `WriteRequest::security`（`WriteSecurity`）に、要求が届いた接続と、
   セッションを作ったときの接続の、SecurityPolicy・MessageSecurityMode・クライアントの証明書を
-  別々に載せる。セッションは作った後で別の接続へ移せるので、片方だけでは足りない。
-  暗号化や署名をする接続では、セッションを作る要求の証明書が、その接続の証明書と同じことは
-  fork が確かめる。
+  別々に載せる。セッションは作った後で別の接続へ移せ、SecurityPolicy と MessageSecurityMode は
+  変わりうるので、片方だけでは足りない。
+  次のことは fork が確かめる。
+  - 暗号化や署名をする接続では、セッションを作る要求の証明書が、その接続の証明書と同じこと。
+  - そのセッションを移す先が、作ったときと同じ証明書の接続であること。平文の接続へも移せない。
+  - 接続（SecureChannel）の更新で、SecurityPolicy・MessageSecurityMode・証明書が変わらないこと。
+    1 本の TCP 接続で SecureChannel を開けるのは 1 回だけで、2 回目は更新か新しい接続にする。
+
   `WriteClient` はクライアントの自己申告のままで、型を分けて取り違えを防ぐ。
   - 扱わない SecurityPolicy、読めない証明書、接続が分からない要求は、平文の接続と同じ値
     （`ConnectionSecurity::UNPROTECTED`）にする。3 つがそろわない組は作れない。
