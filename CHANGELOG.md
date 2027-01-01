@@ -5,7 +5,7 @@
 
 ## [Unreleased]
 
-## [0.5.0] - 2027-01-01
+## [0.5.0] - 2027-01-02
 
 書き込みハンドラーに、確かめた相手の情報を渡す（ADR-0004 の 2027-01-01 の追記、banto-industrial#653）。サーバーは、セッションと接続を、始めたときの証明書に結び付ける。互換でない変更は「変更」に 3 つある。取り込む側は `tag = "v0.5.0"` を使う。
 
@@ -15,7 +15,7 @@
 - `WriteSecurity::encrypted_client_certificate()`。両方の接続が SignAndEncrypt で、証明書の SHA-256 が同じときだけ、その証明書を返す。
 - core の `AcceptedUser`。利用者の照合が、通した利用者に利用する側の識別子を `with_id` で付けられ、`WritePrincipal::User` の `id` に載る。
 - core の `WriteRejection::OutcomeUnknown` と `StatusCode::BAD_TIMEOUT`。機器へ送った後で結果が分からないことを `BadTimeout` で返す。機器へ届いているかもしれないので、クライアントは自動で送り直さないこと。
-- サーバーの `ServerConfig::forward_non_writable_writes`（`with_forward_non_writable_writes`）。書き込み不可の動的タグへの Write もハンドラーへ渡す。既定は今までどおり、渡さずに `BadNotWritable` で断る。
+- サーバーの `ServerConfig::forward_non_writable_writes`（`with_forward_non_writable_writes`）。書き込み不可の動的タグへの Write もハンドラーへ渡す。既定は今までどおり、渡さずに `BadNotWritable` で断る。ハンドラーが書いてよいかを毎回判定する場合だけ有効にすること。
 
 ### 変更
 
