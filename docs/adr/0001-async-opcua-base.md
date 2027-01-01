@@ -72,8 +72,9 @@ node manager へ渡す口（`RequestContext::channel_security`）と、
 前の固定からの差分はこの口と確認だけで、ほかの依存は動かしていない。
 2027-01-01、続けて、セッションを作ったときと同じ証明書の接続へだけ移せるようにし、接続の更新で
 SecurityPolicy・MessageSecurityMode・証明書を変えられないようにし、1 本の接続で SecureChannel を
-開くのを 1 回だけにする修正（fork PR #6）を重ね、
-`aa7a2cd42ec6d91e9e9e71d3d34cba464af96c8e` に固定を移した。接続を開く・更新する要求と、セッションを
+開くのを 1 回だけにし、接続を開く・閉じる要求は 1 つの塊だけを受け、開くときの SecurityPolicy と
+MessageSecurityMode の食い違いを断る修正（fork PR #6）を重ね、
+`8eb1fddf247e19add747ef16b4671225203b62f1` に固定を移した。接続を開く・更新する要求と、セッションを
 作る・有効にする要求を、相手の送った内容を理由に断ったときの記録も debug になる。
 ほかの依存は動かしていない。理由は ADR-0004 の 2027-01-01 の追記。
 sampling interval が -1 のときは実際の購読周期まで最新値だけを保留する。

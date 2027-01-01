@@ -260,6 +260,8 @@ Part 4 の使い分けに合わせるため。
   - そのセッションを移す先が、作ったときと同じ証明書の接続であること。平文の接続へも移せない。
   - 接続（SecureChannel）の更新で、SecurityPolicy・MessageSecurityMode・証明書が変わらないこと。
     1 本の TCP 接続で SecureChannel を開けるのは 1 回だけで、2 回目は更新か新しい接続にする。
+  - 接続を開く・閉じる要求が 1 つの塊だけであること。開くときは、SecurityPolicy と
+    MessageSecurityMode の片方だけが `None` の食い違いも断る。
 
   `WriteClient` はクライアントの自己申告のままで、型を分けて取り違えを防ぐ。
   - 扱わない SecurityPolicy、読めない証明書、接続が分からない要求は、平文の接続と同じ値
