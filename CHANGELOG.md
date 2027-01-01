@@ -5,7 +5,9 @@
 
 ## [Unreleased]
 
-書き込みハンドラーに、確かめた相手の情報を渡す（ADR-0004 の 2027-01-01 の追記、banto-industrial#653）。互換でない変更は「変更」に 3 つある。
+## [0.5.0] - 2027-01-02
+
+書き込みハンドラーに、確かめた相手の情報を渡す（ADR-0004 の 2027-01-01 の追記、banto-industrial#653）。サーバーは、セッションと接続を、始めたときの証明書に結び付ける。互換でない変更は「変更」に 3 つある。取り込む側は `tag = "v0.5.0"` を使う。
 
 ### 追加
 
@@ -13,17 +15,18 @@
 - `WriteSecurity::encrypted_client_certificate()`。両方の接続が SignAndEncrypt で、証明書の SHA-256 が同じときだけ、その証明書を返す。
 - core の `AcceptedUser`。利用者の照合が、通した利用者に利用する側の識別子を `with_id` で付けられ、`WritePrincipal::User` の `id` に載る。
 - core の `WriteRejection::OutcomeUnknown` と `StatusCode::BAD_TIMEOUT`。機器へ送った後で結果が分からないことを `BadTimeout` で返す。機器へ届いているかもしれないので、クライアントは自動で送り直さないこと。
-- サーバーの `ServerConfig::forward_non_writable_writes`（`with_forward_non_writable_writes`）。書き込み不可の動的タグへの Write もハンドラーへ渡す。既定は今までどおり、渡さずに `BadNotWritable` で断る。
+- サーバーの `ServerConfig::forward_non_writable_writes`（`with_forward_non_writable_writes`）。書き込み不可の動的タグへの Write もハンドラーへ渡す。既定は今までどおり、渡さずに `BadNotWritable` で断る。ハンドラーが書いてよいかを毎回判定する場合だけ有効にすること。
 
 ### 変更
 
 - **互換でない変更:** `UserAuthenticator::authenticate` の future（`AuthenticateFuture`）の成功の値を `()` から `AcceptedUser` にした。識別子を付けないなら `Ok(AcceptedUser::new())` を返す。
 - **互換でない変更:** `WritePrincipal::User(String)` を `WritePrincipal::User { name, id }` にした。
 - **互換でない変更:** `WriteRequest::new` の最後に引数 `security: WriteSecurity` を足した。
-- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移し、さらに次の 3 つの変更を足した fork（`8eb1fdd`、fork PR #6）へ移した（ADR-0001、ADR-0004）。
+- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移し、さらに次の 3 つの変更を足した fork（`8eb1fdd`、[fork PR #6](https://github.com/tyaro/async-opcua/pull/6)）へ移した（ADR-0001、ADR-0004）。
 - 暗号化や署名をする接続で作ったセッションは、作ったときと同じ証明書の接続へだけ移せる。違う証明書の接続と平文の接続では、有効にする要求を `BadSecurityChecksFailed` で断る。SecurityPolicy と MessageSecurityMode は移した先で変わりうる。接続（SecureChannel）の更新では SecurityPolicy・MessageSecurityMode・証明書を変えられず、1 本の TCP 接続で SecureChannel を開けるのは 1 回だけになる。どちらも断って接続を閉じる。
 - 接続を開く・閉じる要求は 1 つの塊（chunk）だけを受け、途中や中断の塊なら接続を閉じる。開くときの SecurityPolicy と MessageSecurityMode の食い違い（片方だけが `None`）は `BadSecurityModeRejected` で断る。
 - 接続を開く・更新する要求と、セッションを作る・有効にする要求を、相手の送った内容を理由に断ったとき、async-opcua の記録は error でなく debug になる。利用者の照合で断ったときの banto-opcua の警告は変わらない。
+- workspace の version を 0.5.0 にした。
 
 ## [0.4.1] - 2026-12-29
 
@@ -251,7 +254,8 @@ ADR-0004 の書き込みハンドラーに通す Write を含む。
 - 自由関数 `endpoint_url` を公開 API から外した。`ServerConfig::endpoint_url` を使う。
 - `RunningServer::namespace_index()` を追加。`Error::TagUpdate` の表示文言をタグ操作全般に合わせた。
 
-[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/tyaro/banto-opcua/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tyaro/banto-opcua/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/tyaro/banto-opcua/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tyaro/banto-opcua/compare/v0.3.6...v0.4.0
 [0.3.6]: https://github.com/tyaro/banto-opcua/compare/v0.3.5...v0.3.6
