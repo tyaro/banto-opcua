@@ -254,6 +254,8 @@ Part 4 の使い分けに合わせるため。
 - **確かめた値を渡す。** `WriteRequest::security`（`WriteSecurity`）に、要求が届いた接続と、
   セッションを作ったときの接続の、SecurityPolicy・MessageSecurityMode・クライアントの証明書を
   別々に載せる。セッションは作った後で別の接続へ移せるので、片方だけでは足りない。
+  暗号化や署名をする接続では、セッションを作る要求の証明書が、その接続の証明書と同じことは
+  fork が確かめる。
   `WriteClient` はクライアントの自己申告のままで、型を分けて取り違えを防ぐ。
   - 扱わない SecurityPolicy、読めない証明書、接続が分からない要求は、平文の接続と同じ値
     （`ConnectionSecurity::UNPROTECTED`）にする。3 つがそろわない組は作れない。

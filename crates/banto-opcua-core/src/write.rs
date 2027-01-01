@@ -33,7 +33,8 @@ pub enum WritePrincipal {
 pub struct WriteSecurity {
     /// この Write の要求が届いた接続。
     pub request: ConnectionSecurity,
-    /// セッションを作ったときの接続。
+    /// セッションを作ったときの接続。暗号化や署名をする接続では、セッションを作る要求の
+    /// 証明書が、その接続の証明書と同じことは、基盤の async-opcua の fork が確かめる。
     pub session: ConnectionSecurity,
 }
 

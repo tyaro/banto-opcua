@@ -20,7 +20,7 @@
 - **互換でない変更:** `UserAuthenticator::authenticate` の future（`AuthenticateFuture`）の成功の値を `()` から `AcceptedUser` にした。識別子を付けないなら `Ok(AcceptedUser::new())` を返す。
 - **互換でない変更:** `WritePrincipal::User(String)` を `WritePrincipal::User { name, id }` にした。
 - **互換でない変更:** `WriteRequest::new` の最後に引数 `security: WriteSecurity` を足した。
-- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口を足した fork（`e619b06`、[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移した（ADR-0001）。
+- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（`eb774eb`、[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移した（ADR-0001）。
 
 ## [0.4.1] - 2026-12-29
 

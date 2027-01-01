@@ -1,6 +1,6 @@
 //! Write の要求に付く、接続の暗号化の種類と相手の証明書（ADR-0004 の 2027-01-01 の追記）。
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use banto_opcua_client::{ApplicationIdentity, regenerate_own_certificate};
 use banto_opcua_server::{
@@ -14,7 +14,7 @@ use banto_opcua_server::{
 use opcua::{
     client::{Client, ClientBuilder, IdentityToken, Session},
     core::ResponseMessage,
-    crypto::{SecurityPolicy as UaPolicy, create_signature_data, random},
+    crypto::{PrivateKey, SecurityPolicy as UaPolicy, create_signature_data, random},
     types::{
         ActivateSessionRequest, AnonymousIdentityToken, AttributeId, ByteString,
         CreateSessionRequest, CreateSessionResponse, DataValue, ExtensionObject,
@@ -45,7 +45,33 @@ struct Harness {
     listed: CertificateInfo,
     writes: mpsc::UnboundedReceiver<WriteSecurity>,
     node: NodeId,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+/// `pki` に新しい証明書を作り、サーバーに信頼させたクライアントと、信頼の一覧に出る要約。
+fn trusted_client(server: &RunningServer, pki: &Path) -> (Client, CertificateInfo) {
+    let known = server.trust_list().certificates().expect("一覧を読む");
+    regenerate_own_certificate(pki, &ApplicationIdentity::new(CLIENT_NAME, CLIENT_URI))
+        .expect("クライアントの証明書を作る");
+    server
+        .trust_list()
+        .add_trusted(&std::fs::read(pki.join("own/cert.der")).expect("DER"))
+        .expect("クライアントを信頼する");
+    let mut added = server.trust_list().certificates().expect("一覧を読む");
+    added.retain(|entry| known.iter().all(|k| k.info.sha256 != entry.info.sha256));
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].state, TrustState::Trusted);
+    let client = ClientBuilder::new()
+        .application_name(CLIENT_NAME)
+        .application_uri(CLIENT_URI)
+        .certificate_path("own/cert.der")
+        .private_key_path("private/private.pem")
+        .pki_dir(pki)
+        .trust_server_certs(true)
+        .verify_server_certs(false)
+        .client()
+        .expect("クライアントを作る");
+    (client, added.remove(0).info)
 }
 
 impl Harness {
@@ -69,34 +95,22 @@ impl Harness {
             .expect("書き込み可にする");
         let node = NodeId::new(server.namespace_index(), "PLC2.Cell1.Setpoint");
 
-        let pki = dir.path().join("client");
-        regenerate_own_certificate(&pki, &ApplicationIdentity::new(CLIENT_NAME, CLIENT_URI))
-            .expect("クライアントの証明書を作る");
-        server
-            .trust_list()
-            .add_trusted(&std::fs::read(pki.join("own/cert.der")).expect("DER"))
-            .expect("クライアントを信頼する");
-        let listed = server.trust_list().certificates().expect("一覧を読む");
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].state, TrustState::Trusted);
-        let client = ClientBuilder::new()
-            .application_name(CLIENT_NAME)
-            .application_uri(CLIENT_URI)
-            .certificate_path("own/cert.der")
-            .private_key_path("private/private.pem")
-            .pki_dir(&pki)
-            .trust_server_certs(true)
-            .verify_server_certs(false)
-            .client()
-            .expect("クライアントを作る");
+        let (client, listed) = trusted_client(&server, &dir.path().join("client"));
         Self {
             server,
             client,
-            listed: listed[0].info.clone(),
+            listed,
             writes,
             node,
-            _dir: dir,
+            dir,
         }
+    }
+
+    /// 同じサーバーに信頼された、別の証明書のクライアントに替える。今の接続は残る。
+    fn switch_certificate(&mut self) {
+        let before = self.listed.clone();
+        (self.client, self.listed) = trusted_client(&self.server, &self.dir.path().join("another"));
+        assert_ne!(self.listed.sha256, before.sha256);
     }
 
     async fn connect(&mut self, policy: UaPolicy, mode: UaMode) -> Arc<Session> {
@@ -149,10 +163,16 @@ impl Harness {
 struct LooseSession {
     created: CreateSessionResponse,
     nonce: ByteString,
+    /// 作ったときの証明書の鍵。
+    key: PrivateKey,
 }
 
 impl LooseSession {
-    async fn create(harness: &Harness, connection: &Session) -> Self {
+    /// いまのクライアントの証明書を付けて、`connection` の上でセッションを作る要求を送る。
+    async fn request(
+        harness: &Harness,
+        connection: &Session,
+    ) -> Result<ResponseMessage, opcua::types::Error> {
         let certificate = harness
             .client
             .certificate_store()
@@ -167,27 +187,32 @@ impl LooseSession {
             requested_session_timeout: 30_000.0,
             ..Default::default()
         };
-        let response = connection.channel().send(request, TIMEOUT).await;
+        connection.channel().send(request, TIMEOUT).await
+    }
+
+    async fn create(harness: &Harness, connection: &Session) -> Self {
+        let response = Self::request(harness, connection).await;
         let Ok(ResponseMessage::CreateSession(created)) = response else {
             panic!("CreateSession に失敗: {response:?}");
         };
-        Self {
-            nonce: created.server_nonce.clone(),
-            created: *created,
-        }
-    }
-
-    async fn activate(&mut self, harness: &Harness, connection: &Session, policy: UaPolicy) {
         let key = harness
             .client
             .certificate_store()
             .read()
             .read_own_pkey()
             .expect("自分の鍵");
+        Self {
+            nonce: created.server_nonce.clone(),
+            created: *created,
+            key,
+        }
+    }
+
+    async fn activate(&mut self, connection: &Session, policy: UaPolicy) {
         let request = ActivateSessionRequest {
             request_header: header(connection, &self.created.authentication_token),
             client_signature: create_signature_data(
-                &key,
+                &self.key,
                 policy,
                 &self.created.server_certificate,
                 &self.nonce,
@@ -295,18 +320,70 @@ async fn a_moved_session_keeps_both_connections_apart() {
     );
     for (from, to) in [(&signed, &encrypted), (&encrypted, &signed)] {
         let mut session = LooseSession::create(&harness, &from.0).await;
-        session.activate(&harness, &from.0, from.1).await;
+        session.activate(&from.0, from.1).await;
         session.write(&harness, &from.0).await;
         let before = harness.recorded();
         assert_eq!((&before.request, &before.session), (&from.2, &from.2));
 
-        session.activate(&harness, &to.0, to.1).await;
+        session.activate(&to.0, to.1).await;
         session.write(&harness, &to.0).await;
         let after = harness.recorded();
         assert_eq!((&after.request, &after.session), (&to.2, &from.2));
         assert_eq!(after.encrypted_client_certificate(), None);
     }
     for (connection, ..) in [signed, encrypted] {
+        connection.disconnect().await.expect("切断する");
+    }
+    harness.server.shutdown().await.expect("停止する");
+}
+
+/// 接続の証明書と違う証明書を付けた、セッションを作る要求は断られ、書き込みは届かない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_needs_the_certificate_of_its_connection() {
+    let mut harness = Harness::start().await;
+    let connection = harness
+        .connect(UaPolicy::Basic256Sha256, UaMode::SignAndEncrypt)
+        .await;
+    harness.switch_certificate();
+
+    let response = LooseSession::request(&harness, &connection).await;
+    let Ok(ResponseMessage::ServiceFault(fault)) = response else {
+        panic!("断られていない: {response:?}");
+    };
+    assert_eq!(
+        fault.response_header.service_result,
+        StatusCode::BadSecurityChecksFailed
+    );
+    assert!(harness.writes.try_recv().is_err(), "ハンドラーに届かない");
+
+    connection.disconnect().await.expect("切断する");
+    harness.server.shutdown().await.expect("停止する");
+}
+
+/// 別の証明書の接続から届いた書き込みは、許可用の証明書を返さない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_from_a_connection_with_another_certificate_has_no_certificate() {
+    const POLICY: UaPolicy = UaPolicy::Basic256Sha256;
+    let mut harness = Harness::start().await;
+    let first = harness.connect(POLICY, UaMode::SignAndEncrypt).await;
+    let first_security = harness.protected(SecurityPolicy::Basic256Sha256, SignAndEncrypt);
+    let mut session = LooseSession::create(&harness, &first).await;
+    session.activate(&first, POLICY).await;
+
+    harness.switch_certificate();
+    let second = harness.connect(POLICY, UaMode::SignAndEncrypt).await;
+    let second_security = harness.protected(SecurityPolicy::Basic256Sha256, SignAndEncrypt);
+    session.activate(&second, POLICY).await;
+    session.write(&harness, &second).await;
+
+    let security = harness.recorded();
+    assert_eq!(
+        (&security.request, &security.session),
+        (&second_security, &first_security)
+    );
+    assert_eq!(security.encrypted_client_certificate(), None);
+
+    for connection in [first, second] {
         connection.disconnect().await.expect("切断する");
     }
     harness.server.shutdown().await.expect("停止する");
