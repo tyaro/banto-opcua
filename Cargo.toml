@@ -27,9 +27,10 @@ banto-opcua-pki = { path = "crates/banto-opcua-pki" }
 # feature だけを有効にする（両方を core へ入れない）。
 # 0.19.0 未収録の品質変更通知修正（upstream #274）、採取時刻保持修正（fork PR #1）、
 # 接続終了時のサービス中止（fork PR #2、ADR-0004）、証明書の保存名を拇印だけにし
-# IPv6 のホスト名を照合する修正（fork の fix/thumbprint-cert-file-names、ADR-0009）。
+# IPv6 のホスト名を照合する修正（fork の fix/thumbprint-cert-file-names、ADR-0009）、
+# 要求が届いた接続の暗号化の種類と証明書を渡す口（fork PR #5、ADR-0004）。
 # #17: これらを含む公開版が出たら crates.io に戻す。
-async-opcua = { git = "https://github.com/tyaro/async-opcua", rev = "87b1280c80465e4f7e9b791a3596ab7f6b974435", default-features = false }
+async-opcua = { git = "https://github.com/tyaro/async-opcua", rev = "e619b0645bb8fd8880bfbc8f40bc656acc426772", default-features = false }
 # クライアントのイベントループのストリームを回す。async-opcua が既に引いている。
 futures-util = { version = "0.3", default-features = false }
 # 証明書の SHA-256。async-opcua が既に引いている。
