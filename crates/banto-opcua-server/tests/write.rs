@@ -9,16 +9,17 @@ use std::{
 use banto_opcua_server::{
     OpcUaServer, RunningServer, ServerConfig, TagReading, WriteFuture, WriteHandler,
     model::{
-        DataType, MappedValue, Quality, SampleTimestamps, WritePrincipal, WriteRejection,
-        WriteRequest,
+        DataType, EuRange, MappedValue, Quality, SampleTimestamps, TagMetadata, WritePrincipal,
+        WriteRejection, WriteRequest,
     },
 };
 use opcua::{
     client::{ClientBuilder, DataChangeCallback, IdentityToken, Session},
     crypto::SecurityPolicy,
     types::{
-        AttributeId, DataValue, DateTime, MessageSecurityMode, MonitoredItemCreateRequest, NodeId,
-        ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant, WriteValue,
+        AttributeId, BrowseDescription, BrowseDescriptionResultMask, BrowseDirection, DataValue,
+        DateTime, MessageSecurityMode, MonitoredItemCreateRequest, NodeId, ReadValueId,
+        ReferenceTypeId, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant, WriteValue,
     },
 };
 use tokio::sync::{Semaphore, mpsc};
@@ -56,7 +57,7 @@ impl WriteHandler for ScriptedHandler {
     }
 }
 
-const REJECTIONS: [(&str, WriteRejection, StatusCode); 9] = [
+const REJECTIONS: [(&str, WriteRejection, StatusCode); 10] = [
     (
         "TagNotFound",
         WriteRejection::TagNotFound,
@@ -96,6 +97,11 @@ const REJECTIONS: [(&str, WriteRejection, StatusCode); 9] = [
         "CommunicationError",
         WriteRejection::CommunicationError,
         StatusCode::BadCommunicationError,
+    ),
+    (
+        "OutcomeUnknown",
+        WriteRejection::OutcomeUnknown,
+        StatusCode::BadTimeout,
     ),
     (
         "Internal",
@@ -253,6 +259,31 @@ async fn recv<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
         .await
         .expect("時間切れ")
         .expect("送り手が残っている")
+}
+
+/// タグのただ 1 つのプロパティの NodeId。
+async fn property_of(session: &Session, id: &NodeId) -> NodeId {
+    session
+        .browse(
+            &[BrowseDescription {
+                node_id: id.clone(),
+                browse_direction: BrowseDirection::Forward,
+                reference_type_id: ReferenceTypeId::HasProperty.into(),
+                include_subtypes: true,
+                node_class_mask: 0,
+                result_mask: BrowseDescriptionResultMask::all().bits(),
+            }],
+            0,
+            None,
+        )
+        .await
+        .expect("Browse する")
+        .remove(0)
+        .references
+        .expect("プロパティがある")
+        .remove(0)
+        .node_id
+        .node_id
 }
 
 fn reading(number: f64) -> TagReading {
@@ -502,6 +533,127 @@ async fn tags_that_are_not_writable_stay_current_read() {
     );
     harness.assert_no_calls();
     harness.server.shutdown().await.expect("サーバーを停止する");
+}
+
+/// 設定で選ぶと、書けない動的タグの Write もハンドラーへ渡す。ほかの検査は変わらない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_writable_tags_reach_the_handler_only_when_chosen() {
+    for forward in [false, true] {
+        let mut harness = Harness::start(
+            ServerConfig::default()
+                .with_none_endpoint(true)
+                .with_forward_non_writable_writes(forward),
+        )
+        .await;
+        let (session, _pki) = connect(&harness.server).await;
+        harness
+            .server
+            .add_tag(CONNECTION, GROUP, "NotWritable", MappedValue::Double(1.0))
+            .expect("タグを登録する");
+        harness
+            .server
+            .add_tag_reading_with_metadata(
+                CONNECTION,
+                GROUP,
+                "Speed",
+                reading(1.0),
+                &TagMetadata::new().with_eu_range(EuRange::new(0.0, 100.0)),
+            )
+            .expect("レンジ付きのタグを登録する");
+        let speed = tag_id(&harness.server, "Speed");
+        let boolean = DataValue {
+            value: Some(Variant::Boolean(true)),
+            ..Default::default()
+        };
+
+        // 選んでも届かないもの。
+        let sample = NodeId::new(harness.server.namespace_index(), "PLC1.Line1.Speed");
+        let folder = NodeId::new(
+            harness.server.namespace_index(),
+            format!("{CONNECTION}.{GROUP}"),
+        );
+        let range = property_of(&session, &speed).await;
+        let refused = [
+            value_write(&sample, double(2.0)),
+            value_write(&sample, boolean.clone()),
+            value_write(&folder, double(2.0)),
+            value_write(&range, double(2.0)),
+            WriteValue {
+                attribute_id: AttributeId::DisplayName as u32,
+                ..value_write(&speed, double(2.0))
+            },
+            WriteValue {
+                attribute_id: AttributeId::AccessLevel as u32,
+                ..value_write(&speed, double(2.0))
+            },
+        ];
+        assert_eq!(
+            session.write(&refused).await.expect("Write する"),
+            vec![StatusCode::BadNotWritable; refused.len()],
+            "forward = {forward}"
+        );
+        // 型・範囲・IndexRange・StatusCode の検査は、選んでもハンドラーより先。
+        let invalid = [
+            (value_write(&speed, boolean), StatusCode::BadTypeMismatch),
+            (
+                value_write(&speed, double(f64::NAN)),
+                StatusCode::BadOutOfRange,
+            ),
+            (
+                WriteValue {
+                    index_range: "0".parse().expect("IndexRange"),
+                    ..value_write(&speed, double(2.0))
+                },
+                StatusCode::BadIndexRangeNoData,
+            ),
+            (
+                value_write(
+                    &speed,
+                    DataValue {
+                        status: Some(StatusCode::Bad),
+                        ..double(2.0)
+                    },
+                ),
+                StatusCode::BadWriteNotSupported,
+            ),
+        ];
+        for (request, expected) in invalid {
+            let expected = if forward {
+                expected
+            } else {
+                StatusCode::BadNotWritable
+            };
+            assert_eq!(
+                session.write(&[request]).await.expect("Write する"),
+                [expected],
+                "forward = {forward}"
+            );
+        }
+        harness.assert_no_calls();
+
+        let accepted = write_one(&session, &speed, double(2.0)).await;
+        let read_only = tag_id(&harness.server, "NotWritable");
+        assert_eq!(
+            write_one(&session, &read_only, double(2.0)).await,
+            StatusCode::BadNotWritable
+        );
+        if forward {
+            assert_eq!(accepted, StatusCode::Good);
+            assert_eq!(recv(&mut harness.calls).await.tag, "Speed");
+            assert_eq!(recv(&mut harness.calls).await.tag, "NotWritable");
+        } else {
+            assert_eq!(accepted, StatusCode::BadNotWritable);
+        }
+        harness.assert_no_calls();
+        // 表示は変わらない。
+        for attribute in [AttributeId::AccessLevel, AttributeId::UserAccessLevel] {
+            assert_eq!(
+                read_attribute(&session, &speed, attribute).await.value,
+                Some(Variant::Byte(1))
+            );
+        }
+        harness.server.shutdown().await.expect("サーバーを停止する");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

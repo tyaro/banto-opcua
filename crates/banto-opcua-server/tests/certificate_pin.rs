@@ -15,7 +15,8 @@ use banto_opcua_client::{
 };
 use banto_opcua_server::{
     AuthenticateFuture, OpcUaServer, RunningServer, ServerConfig, ServerHandlers,
-    UserAuthenticator, model::UserNameLogin,
+    UserAuthenticator,
+    model::{AcceptedUser, UserNameLogin},
 };
 
 /// 呼ばれた回数を数え、すべて通す。
@@ -31,7 +32,7 @@ impl CountingUsers {
 impl UserAuthenticator for CountingUsers {
     fn authenticate(&self, _: UserNameLogin) -> AuthenticateFuture {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(AcceptedUser::new()) })
     }
 }
 

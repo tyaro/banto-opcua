@@ -64,7 +64,8 @@ Hub の OPC UA クライアントのドライバ（banto-industrial #678）も�
   出ない。信頼していない証明書は信頼の一覧の拒否の側に、期限切れは証明書の有効期間に
   現れるので、利用する側はそれを画面に出す。
 - **書き込みの主体:** UserName で照合を通したセッションの Write は
-  `WritePrincipal::User(利用者名)` としてハンドラーへ渡す。
+  `WritePrincipal::User` としてハンドラーへ渡す。2027-01-01 から、照合の関数が付けた
+  識別子も載せる（[ADR-0004](0004-write-through-host-handler.md) の追記）。
 
 ### 自分の証明書（ADR-0003 の続き）
 

@@ -191,9 +191,13 @@ impl OpcUaServer {
             }));
         let mut builder = builder.with_node_manager(fixed_tags::node_manager(
             namespace_uri.clone(),
-            handlers
-                .write_handler
-                .map(|handler| WritePath::new(handler, config.max_concurrent_writes)),
+            handlers.write_handler.map(|handler| {
+                WritePath::new(
+                    handler,
+                    config.max_concurrent_writes,
+                    config.forward_non_writable_writes,
+                )
+            }),
         ));
         // async-opcua の既定値 100 ms は 0 要求も補正する。厳密な採取時刻が
         // 必要なクライアントには、実際に 0 ms の監視項目を作れるようにする。

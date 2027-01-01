@@ -13,15 +13,17 @@ use std::{
 
 use async_trait::async_trait;
 use banto_opcua_core::{
-    MessageSecurityMode, Password, SecurityPolicy, UserNameLogin, UserRejection,
+    AcceptedUser, ConnectionSecurity, MessageSecurityMode, Password, SecurityPolicy, UserNameLogin,
+    UserRejection, WritePrincipal, WriteSecurity,
 };
 use opcua::{
-    crypto::SecurityPolicy as UaSecurityPolicy,
+    crypto::{SecurityPolicy as UaSecurityPolicy, X509},
     server::{
         ServerEndpoint,
         authenticator::{
             AuthManager, Password as UaPassword, UserToken, user_pass_security_policy_id,
         },
+        node_manager::RequestContext,
     },
     types::{
         Error as UaError, MessageSecurityMode as UaMessageSecurityMode, StatusCode, UAString,
@@ -31,7 +33,7 @@ use opcua::{
 
 /// [`UserAuthenticator::authenticate`] が返す future。
 pub type AuthenticateFuture =
-    Pin<Box<dyn Future<Output = Result<(), UserRejection>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<AcceptedUser, UserRejection>> + Send + 'static>>;
 
 /// 利用者名とパスワードを照合する、利用者の処理（ADR-0009）。
 ///
@@ -41,7 +43,8 @@ pub type AuthenticateFuture =
 /// [`UserRejection::TimedOut`] として断る。クライアントへは理由を区別せずに
 /// `BadUserAccessDenied` を返す。
 pub trait UserAuthenticator: Send + Sync + 'static {
-    /// 1 回のログインを照合する。通すなら `Ok(())`。
+    /// 1 回のログインを照合する。通すなら `Ok(AcceptedUser::new())`。
+    /// [`AcceptedUser::with_id`] で付けた識別子は、この利用者の書き込みの主体に載る。
     fn authenticate(&self, login: UserNameLogin) -> AuthenticateFuture;
 }
 
@@ -51,13 +54,87 @@ const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// async-opcua が Anonymous のトークンに求める policy_id。async-opcua の値と同じにする。
 const ANONYMOUS_POLICY_ID: &str = "anonymous";
 
-/// 利用者のトークンの接頭辞。利用者名がどんな文字列でも、async-opcua の Anonymous の
-/// 印（`ANONYMOUS`）と取り違えないようにする。
+/// 識別子の無い利用者のトークンの接頭辞。後ろは利用者名だけ。
+///
+/// async-opcua は利用者を文字列 1 本で運ぶ。利用者名と識別子がどんな文字列でも、
+/// 互いに、また async-opcua の Anonymous の印（`ANONYMOUS`）と取り違えないよう、
+/// 識別子の有無を接頭辞で、識別子と名前の境目を長さで表す。
 const USER_TOKEN_PREFIX: &str = "user:";
 
-/// 照合を通した UserName のトークンから利用者名を取り出す。Anonymous なら `None`。
-pub(crate) fn user_name_of(token: &UserToken) -> Option<&str> {
-    token.0.strip_prefix(USER_TOKEN_PREFIX)
+/// 識別子のある利用者のトークンの接頭辞。後ろは
+/// `<識別子のバイト数>:<識別子><利用者名>`。
+const USER_WITH_ID_TOKEN_PREFIX: &str = "user-id:";
+
+/// 照合を通した利用者のトークンを作る。[`principal_of`] で戻せる。
+fn user_token(name: &str, id: Option<&str>) -> UserToken {
+    UserToken(match id {
+        None => format!("{USER_TOKEN_PREFIX}{name}"),
+        Some(id) => format!("{USER_WITH_ID_TOKEN_PREFIX}{}:{id}{name}", id.len()),
+    })
+}
+
+/// トークンから書き込みの主体を取り出す。Anonymous でも [`user_token`] の形でもなければ
+/// `None`（断ること）。
+pub(crate) fn principal_of(token: &UserToken) -> Option<WritePrincipal> {
+    if token.is_anonymous() {
+        return Some(WritePrincipal::Anonymous);
+    }
+    if let Some(name) = token.0.strip_prefix(USER_TOKEN_PREFIX) {
+        return Some(WritePrincipal::User {
+            name: name.to_owned(),
+            id: None,
+        });
+    }
+    let (length, rest) = token
+        .0
+        .strip_prefix(USER_WITH_ID_TOKEN_PREFIX)?
+        .split_once(':')?;
+    let (id, name) = rest.split_at_checked(length.parse().ok()?)?;
+    Some(WritePrincipal::User {
+        name: name.to_owned(),
+        id: Some(id.to_owned()),
+    })
+}
+
+/// 要求が届いた接続と、セッションを作ったときの接続の、暗号化の種類と証明書。
+///
+/// 証明書の要約を作るので、Write の要求ごとに 1 回だけ呼ぶ。
+pub(crate) fn write_security(context: &RequestContext) -> WriteSecurity {
+    let request = context
+        .channel_security()
+        .map_or(ConnectionSecurity::UNPROTECTED, |channel| {
+            connection_security(
+                channel.security_policy.to_uri(),
+                channel.security_mode,
+                channel.client_certificate(),
+            )
+        });
+    let session = context.session.read();
+    WriteSecurity::new(
+        request,
+        connection_security(
+            session.security_policy_uri(),
+            session.message_security_mode(),
+            session.client_certificate(),
+        ),
+    )
+}
+
+/// 扱わない SecurityPolicy と読めない証明書は、平文の接続と同じにする。
+fn connection_security(
+    policy_uri: &str,
+    mode: UaMessageSecurityMode,
+    certificate: Option<&X509>,
+) -> ConnectionSecurity {
+    let policy = SecurityPolicy::from_uri(policy_uri).unwrap_or(SecurityPolicy::None);
+    if policy == SecurityPolicy::None {
+        return ConnectionSecurity::UNPROTECTED;
+    }
+    // 信頼の一覧と同じ関数で要約し、拇印と SHA-256 を必ず一致させる。
+    let certificate = certificate
+        .and_then(|certificate| certificate.to_der().ok())
+        .and_then(|der| banto_opcua_pki::certificate_info(&der).ok());
+    ConnectionSecurity::new(policy, core_mode(mode), certificate)
 }
 
 /// 受け付けた・断ったセッションの記録の 1 件。
@@ -217,8 +294,8 @@ impl AuthManager for Gatekeeper {
             .await
             .unwrap_or(Err(UserRejection::TimedOut));
         match result {
-            Ok(()) => {
-                let token = UserToken(format!("{USER_TOKEN_PREFIX}{user_name}"));
+            Ok(accepted) => {
+                let token = user_token(&user_name, accepted.id.as_deref());
                 self.log
                     .push(endpoint, SecurityEventKind::UserAccepted { user_name });
                 Ok(token)
@@ -316,16 +393,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_tokens_never_look_anonymous() {
-        let token = UserToken(format!("{USER_TOKEN_PREFIX}ANONYMOUS"));
-        assert!(!token.is_anonymous());
-        assert_eq!(user_name_of(&token), Some("ANONYMOUS"));
+    fn user_tokens_carry_any_name_and_id_without_mix_ups() {
+        let long = "長い名前:".repeat(10_000);
+        let texts = [
+            "",
+            "ANONYMOUS",
+            "operator",
+            ":",
+            "2",
+            "2:",
+            "1:2",
+            "12",
+            "user:operator",
+            "user-id:2:12operator",
+            "2:12operator",
+            "-id:2:12operator",
+            "利用者\0\n",
+            &long,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for name in texts {
+            for id in [None].into_iter().chain(texts.map(Some)) {
+                let token = user_token(name, id);
+                assert!(!token.is_anonymous());
+                assert_eq!(
+                    principal_of(&token),
+                    Some(WritePrincipal::User {
+                        name: name.to_owned(),
+                        id: id.map(str::to_owned),
+                    })
+                );
+                assert!(seen.insert(token.0), "別の利用者は別のトークンになる");
+            }
+        }
+        assert_eq!(seen.len(), texts.len() * (texts.len() + 1));
+    }
+
+    #[test]
+    fn only_known_tokens_have_a_principal() {
+        let principal = |token: &str| principal_of(&UserToken(token.to_owned()));
         assert_eq!(
-            user_name_of(&UserToken(
-                opcua::server::ANONYMOUS_USER_TOKEN_ID.to_owned()
-            )),
-            None
+            principal(opcua::server::ANONYMOUS_USER_TOKEN_ID),
+            Some(WritePrincipal::Anonymous)
         );
+        for token in [
+            "",
+            "operator",
+            "user",
+            "user-id:",
+            "user-id:2",
+            "user-id::x",
+            "user-id:x:12",
+            "user-id:-1:12",
+            "user-id:3:12",
+            // 文字の途中で切れる長さ。
+            "user-id:1:番",
+        ] {
+            assert_eq!(principal(token), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn unknown_policies_and_missing_certificates_are_unprotected() {
+        let pki = tempfile::tempdir().expect("一時ディレクトリ");
+        banto_opcua_pki::regenerate_own_certificate(
+            pki.path(),
+            &banto_opcua_pki::ApplicationIdentity::new("test", "urn:banto:test"),
+        )
+        .expect("証明書を作る");
+        let der = std::fs::read(pki.path().join(banto_opcua_pki::CERTIFICATE_PATH)).expect("DER");
+        let certificate = X509::from_der(&der).expect("証明書");
+        let secure = SecurityPolicy::Basic256Sha256.uri();
+        let mode = UaMessageSecurityMode::SignAndEncrypt;
+
+        let protected = connection_security(secure, mode, Some(&certificate));
+        assert_eq!(protected.security_policy(), SecurityPolicy::Basic256Sha256);
+        assert_eq!(
+            protected.security_mode(),
+            MessageSecurityMode::SignAndEncrypt
+        );
+        assert!(protected.client_certificate().is_some());
+        for (uri, mode, certificate) in [
+            (SecurityPolicy::None.uri(), mode, Some(&certificate)),
+            (
+                UaSecurityPolicy::Basic256.to_uri(),
+                mode,
+                Some(&certificate),
+            ),
+            ("", mode, Some(&certificate)),
+            (secure, UaMessageSecurityMode::None, Some(&certificate)),
+            (secure, UaMessageSecurityMode::Invalid, Some(&certificate)),
+            (secure, mode, None),
+        ] {
+            assert_eq!(
+                connection_security(uri, mode, certificate),
+                ConnectionSecurity::UNPROTECTED,
+                "{uri} {mode:?}"
+            );
+        }
     }
 
     #[test]

@@ -63,6 +63,13 @@ Part 4 5.13.1.5 に合わせて直っている。
 サーバーが断ったことを ERROR でも出さないようにする修正
 （[fork PR #4](https://github.com/tyaro/async-opcua/pull/4)）を重ね、`87b1280c80465e4f7e9b791a3596ab7f6b974435` に固定を移した。
 認証前の相手が接続の数だけログを増やせないようにするためで、理由は ADR-0009 の「拒否の一覧の上限」。
+2027-01-01、サービスの要求が届いた接続の SecurityPolicy・MessageSecurityMode・クライアントの証明書を
+node manager へ渡す口（`RequestContext::channel_security`）と、
+セッションを作る要求の証明書が、その接続の証明書と同じことの確認
+（[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）を重ね、
+`eb774ebc9d66281f429acd0125738bcb98a0bb84` に固定を移した。セッションから取れるのは作ったときの接続の
+値だけで、後で別の接続へ移したセッションを見分けられないため。理由は ADR-0004 の 2027-01-01 の追記。
+前の固定からの差分はこの口と確認だけで、ほかの依存は動かしていない。
 sampling interval が -1 のときは実際の購読周期まで最新値だけを保留する。
 これらの修正を含む公開版が出たら crates.io 依存へ戻す（[#17](https://github.com/tyaro/banto-opcua/issues/17)）。
 基点の upstream コミットには 0.19.0 以降の別の変更も含まれるため、依存更新時は

@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+書き込みハンドラーに、確かめた相手の情報を渡す（ADR-0004 の 2027-01-01 の追記、banto-industrial#653）。互換でない変更は「変更」に 3 つある。
+
+### 追加
+
+- core の `WriteRequest::security`（`WriteSecurity`）。要求が届いた接続（`request`）と、セッションを作ったときの接続（`session`）の、SecurityPolicy・MessageSecurityMode・クライアントの証明書を `ConnectionSecurity` で別々に持つ。扱わない SecurityPolicy や読めない証明書は、平文の接続（`ConnectionSecurity::UNPROTECTED`）と同じ値になる。証明書の拇印と SHA-256 は `TrustList` の一覧と一致する。
+- `WriteSecurity::encrypted_client_certificate()`。両方の接続が SignAndEncrypt で、証明書の SHA-256 が同じときだけ、その証明書を返す。
+- core の `AcceptedUser`。利用者の照合が、通した利用者に利用する側の識別子を `with_id` で付けられ、`WritePrincipal::User` の `id` に載る。
+- core の `WriteRejection::OutcomeUnknown` と `StatusCode::BAD_TIMEOUT`。機器へ送った後で結果が分からないことを `BadTimeout` で返す。機器へ届いているかもしれないので、クライアントは自動で送り直さないこと。
+- サーバーの `ServerConfig::forward_non_writable_writes`（`with_forward_non_writable_writes`）。書き込み不可の動的タグへの Write もハンドラーへ渡す。既定は今までどおり、渡さずに `BadNotWritable` で断る。
+
+### 変更
+
+- **互換でない変更:** `UserAuthenticator::authenticate` の future（`AuthenticateFuture`）の成功の値を `()` から `AcceptedUser` にした。識別子を付けないなら `Ok(AcceptedUser::new())` を返す。
+- **互換でない変更:** `WritePrincipal::User(String)` を `WritePrincipal::User { name, id }` にした。
+- **互換でない変更:** `WriteRequest::new` の最後に引数 `security: WriteSecurity` を足した。
+- async-opcua の固定を、要求が届いた接続の暗号化の種類と証明書を渡す口と、セッションを作る要求の証明書がその接続の証明書と同じことの確認を足した fork（`eb774eb`、[fork PR #5](https://github.com/tyaro/async-opcua/pull/5)）へ移した（ADR-0001）。
+
 ## [0.4.1] - 2026-12-29
 
 サーバーが利用者の照合で断ったとき、相手が送った文字をログに残さない（ADR-0009、banto-industrial#1017）。公開の API と、記録（`SecurityEvent`）の中身は変えていない。取り込む側は `tag = "v0.4.1"` を使う。

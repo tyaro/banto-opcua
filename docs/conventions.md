@@ -21,8 +21,11 @@ rustfmt / clippy に委ねる。
 
 OPC UA の Write は、利用者が渡す書き込みハンドラーを通してだけ受け付ける。
 サーバーが自分でノードの値を書き換えたり、PLC へ書いたりしない。ハンドラーが
-無いときと、書けないタグの AccessLevel は CurrentRead のみ。認可と監査は
-ハンドラーの側（banto-hub の書き込み経路）で行う。設計は
+無いときと、書けないタグの AccessLevel は CurrentRead のみ。書けないタグへの Write は
+ハンドラーへ渡さずに断る。利用者が設定（`forward_non_writable_writes`）で選んだときだけ
+渡し、書けるかはハンドラーが決める。認可と監査は
+ハンドラーの側（banto-hub の書き込み経路）で行い、相手の判断には自己申告の
+`WriteClient` でなく、サーバーが確かめた `WriteSecurity` を使う。設計は
 [ADR-0004](adr/0004-write-through-host-handler.md)。
 
 ## 3. core はプロトコル実装を知らない

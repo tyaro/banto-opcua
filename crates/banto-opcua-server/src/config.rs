@@ -75,6 +75,16 @@ pub struct ServerConfig {
     /// 上限に達しているノードは、ハンドラーを呼ばずに `BadResourceUnavailable`
     /// にする。待ち行列にはしない（ADR-0004）。
     pub max_concurrent_writes: NonZeroUsize,
+    /// 書き込み不可のタグへの Write も、書き込みハンドラーへ渡す。既定は渡さず、
+    /// `BadNotWritable` で断る。
+    ///
+    /// 渡すと、AccessLevel と UserAccessLevel は表示だけになり、**書けるかどうかは
+    /// ハンドラーが毎回決める**。書けないタグを断る処理がハンドラーに無いまま有効に
+    /// しないこと。断ったことも記録したい利用者のためのもの（ADR-0004）。
+    ///
+    /// サンプルタグ、Value 以外の属性、変数でないノードは、有効にしても渡さずに断る。
+    /// 型・範囲・IndexRange・StatusCode の検査と同時実行数の上限も変わらない。
+    pub forward_non_writable_writes: bool,
     /// 1 セッションに作れる購読の数の上限。既定は 10（async-opcua の既定）。
     ///
     /// 超えた CreateSubscription は `BadTooManySubscriptions` で拒否する。購読を 1 つしか
@@ -128,6 +138,7 @@ impl Default for ServerConfig {
             max_nodes_per_read: DEFAULT_MAX_NODES_PER_READ,
             max_nodes_per_write: DEFAULT_MAX_NODES_PER_WRITE,
             max_concurrent_writes: DEFAULT_MAX_CONCURRENT_WRITES,
+            forward_non_writable_writes: false,
             max_subscriptions_per_session: DEFAULT_MAX_SUBSCRIPTIONS_PER_SESSION,
             security_policies: SecurityPolicy::SECURE.to_vec(),
             security_modes: MessageSecurityMode::SECURE.to_vec(),
@@ -221,6 +232,13 @@ impl ServerConfig {
     /// 同時に走る書き込みハンドラーの数の上限を設定する。
     pub fn with_max_concurrent_writes(mut self, max: NonZeroUsize) -> Self {
         self.max_concurrent_writes = max;
+        self
+    }
+
+    /// 書き込み不可のタグへの Write もハンドラーへ渡すか選ぶ
+    /// （[`Self::forward_non_writable_writes`]）。
+    pub fn with_forward_non_writable_writes(mut self, enabled: bool) -> Self {
+        self.forward_non_writable_writes = enabled;
         self
     }
 

@@ -4,7 +4,7 @@
 //! ハンドラーは成功か [`WriteRejection`] を返す。拒否の理由から StatusCode への
 //! 写像は [`status_code_for_write_rejection`]。
 
-use crate::{MappedValue, StatusCode};
+use crate::{CertificateInfo, ConnectionSecurity, MappedValue, MessageSecurityMode, StatusCode};
 
 /// 書いた主体。証明書の利用者トークンは受け付けないので、主体にも無い（ADR-0009）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -12,14 +12,60 @@ use crate::{MappedValue, StatusCode};
 pub enum WritePrincipal {
     /// Anonymous のユーザートークン。匿名を許すかどうかはハンドラーが決める。
     Anonymous,
-    /// 利用者の照合を通った UserName のトークン。値は照合に渡した利用者名。
-    User(String),
+    /// 利用者の照合を通った UserName のトークン。
+    User {
+        /// 照合に渡した利用者名。
+        name: String,
+        /// 照合の関数が付けた識別子（[`AcceptedUser::id`](crate::AcceptedUser::id)）。
+        /// クライアントが送った値ではない。付けていなければ `None`。
+        id: Option<String>,
+    },
+}
+
+/// 書き込みの相手について、サーバーが**確かめた値**。自己申告の [`WriteClient`] とは違い、
+/// 書いてよい相手かの判断に使える。
+///
+/// セッションは、作った後で別の接続へ移せる。そこで、要求が届いた接続と、セッションを
+/// 作ったときの接続を別々に持つ。判断には両方が要るので、
+/// [`Self::encrypted_client_certificate`] を使う。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct WriteSecurity {
+    /// この Write の要求が届いた接続。
+    pub request: ConnectionSecurity,
+    /// セッションを作ったときの接続。暗号化や署名をする接続では、セッションを作る要求の
+    /// 証明書が、その接続の証明書と同じことは、基盤の async-opcua の fork が確かめる。
+    pub session: ConnectionSecurity,
+}
+
+impl WriteSecurity {
+    pub const fn new(request: ConnectionSecurity, session: ConnectionSecurity) -> Self {
+        Self { request, session }
+    }
+
+    /// 要求が届いた接続とセッションを作った接続が、どちらも SignAndEncrypt で、
+    /// 同じ証明書（SHA-256 が同じ）のときだけ、その証明書を返す。それ以外は `None`。
+    ///
+    /// その証明書にいま書き込みを許しているかは、利用する側が確かめる。
+    pub fn encrypted_client_certificate(&self) -> Option<&CertificateInfo> {
+        let encrypted = |connection: &ConnectionSecurity| {
+            connection.security_mode() == MessageSecurityMode::SignAndEncrypt
+        };
+        let certificate = self.request.client_certificate()?;
+        let session = self.session.client_certificate()?;
+        (encrypted(&self.request)
+            && encrypted(&self.session)
+            && certificate.sha256.is_some()
+            && certificate.sha256 == session.sha256)
+            .then_some(certificate)
+    }
 }
 
 /// 接続元の情報。async-opcua のセッションから取れるものに限る。
 ///
 /// 接続元の IP アドレスはセッションに伝わっていないので含まない。値は
-/// クライアントの自己申告で、主体の確認には使えない。
+/// クライアントの**自己申告**で、主体の確認には使えない。サーバーが確かめた値は
+/// [`WriteSecurity`]。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct WriteClient {
@@ -71,8 +117,10 @@ pub struct WriteRequest {
     pub value: MappedValue,
     /// 書いた主体。
     pub principal: WritePrincipal,
-    /// 接続元の情報。
+    /// 接続元の情報（クライアントの自己申告）。
     pub client: WriteClient,
+    /// 接続の暗号化の種類と相手の証明書（サーバーが確かめた値）。
+    pub security: WriteSecurity,
 }
 
 impl WriteRequest {
@@ -83,6 +131,7 @@ impl WriteRequest {
         value: MappedValue,
         principal: WritePrincipal,
         client: WriteClient,
+        security: WriteSecurity,
     ) -> Self {
         Self {
             connection: connection.into(),
@@ -91,11 +140,13 @@ impl WriteRequest {
             value,
             principal,
             client,
+            security,
         }
     }
 }
 
-/// ハンドラーが書き込みを拒否した理由。
+/// ハンドラーが書き込みの成功を返せない理由。[`Self::OutcomeUnknown`] のほかは、
+/// 機器へ書いていないか、失敗が確かなもの。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WriteRejection {
@@ -115,6 +166,11 @@ pub enum WriteRejection {
     RateLimited,
     /// 機器との通信に失敗した。
     CommunicationError,
+    /// 機器へ送った後、結果が分からない。クライアントへは `BadTimeout` を返す。
+    ///
+    /// **機器へ届いているかもしれない。クライアントは自動で送り直さないこと。**
+    /// 送っていないことが確かなら、ほかの理由を返す。
+    OutcomeUnknown,
     /// 内部エラー（監査の失敗を含む）。
     Internal,
 }
@@ -133,6 +189,7 @@ pub const fn status_code_for_write_rejection(rejection: WriteRejection) -> Statu
         WriteRejection::OutOfService => StatusCode::BAD_OUT_OF_SERVICE,
         WriteRejection::RateLimited => StatusCode::BAD_REQUEST_NOT_ALLOWED,
         WriteRejection::CommunicationError => StatusCode::BAD_COMMUNICATION_ERROR,
+        WriteRejection::OutcomeUnknown => StatusCode::BAD_TIMEOUT,
         WriteRejection::Internal => StatusCode::BAD_INTERNAL_ERROR,
     }
 }
@@ -140,6 +197,49 @@ pub const fn status_code_for_write_rejection(rejection: WriteRejection) -> Statu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CertificateSha256, SecurityPolicy};
+
+    /// 2 つの接続の組を総当たりし、両方が SignAndEncrypt で証明書が同じときだけ返す。
+    #[test]
+    fn only_the_same_certificate_on_two_encrypted_connections_counts() {
+        let certificate = |byte| {
+            // 拇印と名前は同じにして、SHA-256 だけで見分けることを確かめる。
+            CertificateInfo::new("AB", "CN=x", None, None)
+                .with_sha256(CertificateSha256::new([byte; 32]))
+        };
+        let mut connections = vec![ConnectionSecurity::UNPROTECTED];
+        for policy in SecurityPolicy::SECURE {
+            for mode in MessageSecurityMode::SECURE {
+                for byte in [1, 2] {
+                    connections.push(ConnectionSecurity::new(
+                        policy,
+                        mode,
+                        Some(certificate(byte)),
+                    ));
+                }
+            }
+        }
+        let mut accepted = 0;
+        for request in &connections {
+            for session in &connections {
+                let security = WriteSecurity::new(request.clone(), session.clone());
+                let same = [1, 2].map(certificate).into_iter().find(|certificate| {
+                    [request, session].iter().all(|connection| {
+                        connection.security_mode() == MessageSecurityMode::SignAndEncrypt
+                            && connection.client_certificate() == Some(certificate)
+                    })
+                });
+                assert_eq!(
+                    security.encrypted_client_certificate(),
+                    same.as_ref(),
+                    "{security:?}"
+                );
+                accepted += usize::from(same.is_some());
+            }
+        }
+        // 3 つの SecurityPolicy の組 9 通り × 証明書 2 枚。
+        assert_eq!(accepted, 18);
+    }
 
     #[test]
     fn every_rejection_is_bad_and_distinct() {
@@ -152,6 +252,7 @@ mod tests {
             WriteRejection::OutOfService,
             WriteRejection::RateLimited,
             WriteRejection::CommunicationError,
+            WriteRejection::OutcomeUnknown,
             WriteRejection::Internal,
         ];
         let codes: std::collections::HashSet<_> = all
